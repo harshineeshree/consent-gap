@@ -12,6 +12,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+import consent
 import site_inspect as si
 
 PAGE = """<!doctype html><html><head>
@@ -49,6 +50,46 @@ BROWSER_ROUTES = {  # path -> (content type, extra headers, body)
 }
 
 
+BANNER = """<div id="cookie-bar" style="position:fixed;bottom:0;left:0;right:0;padding:12px;background:#eee">
+  <p>We use cookies and similar technologies to personalise ads and measure traffic.</p>
+  <button>Accept all</button> <button>Reject all</button> <a href="#prefs">Manage preferences</a>
+</div>"""
+
+CONSENT_ROUTES = {
+    "/c/banner": f"""<!doctype html><html><body><main><h1>News</h1><p>Article text.</p></main>{BANNER}
+<script>
+  document.cookie = "_ga=GA1.1.123.456; path=/; max-age=63072000";
+  document.cookie = "_gid=GA1.1.789; path=/; max-age=86400";
+  document.cookie = "OptanonConsent=isGpcEnabled=0; path=/; max-age=600";
+  document.cookie = "prefs=compact; path=/";
+</script></body></html>""",
+    "/c/hidden": f"<!doctype html><html><body><div style='display:none'>{BANNER}</div></body></html>",
+    "/c/footer": """<!doctype html><html><body><p>Article.</p><footer>
+<p>Read about how we use cookies on this site and in our apps.</p>
+<a href="/cookies">Cookie policy</a> <a href="/prefs">Manage cookies</a></footer></body></html>""",
+    "/c/iframe": """<!doctype html><html><body><p>Article.</p>
+<iframe src="/c/frame-banner" style="position:fixed;bottom:0;left:0;width:100%;height:150px;border:0">
+</iframe></body></html>""",
+    "/c/frame-banner": """<!doctype html><html><body>
+<p>This site uses cookies to show you relevant ads.</p>
+<button>I agree</button> <button>Settings</button></body></html>""",
+    "/c/shadow": """<!doctype html><html><body><p>Article.</p><div id="host"></div><script>
+const root = document.getElementById('host').attachShadow({mode: 'open'});
+root.innerHTML = '<div style="position:fixed;top:0;left:0;right:0;background:#fff">' +
+  '<p>We value your privacy. We use cookies to analyse our traffic.</p>' +
+  '<button>Accept</button><button>Decline</button></div>';
+</script></body></html>""",
+    "/c/known": """<!doctype html><html><body><p>Article.</p>
+<div id="CybotCookiebotDialog" style="position:fixed;bottom:0;left:0;right:0;height:80px;background:#fff">
+<span>Diese Webseite verwendet Cookies</span></div></body></html>""",
+    "/c/tcf": """<!doctype html><html><body><p>Article.</p>
+<div id="onetrust-consent-sdk"><div id="onetrust-banner-sdk" style="display:none">
+<p>We use cookies.</p><button>Accept</button></div></div>
+<script>window.__tcfapi = (cmd, version, cb) =>
+  cb({gdprApplies: false, eventStatus: 'tcloaded', cmpId: 28}, true);</script></body></html>""",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     cookie_seen_on_page = None
 
@@ -78,6 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             ], gzip.compress(PAGE.encode()))
         elif self.path == "/b/start":
             self._send(302, [("Location", "/b/page"), ("Set-Cookie", "hop=1; Path=/")])
+        elif self.path in CONSENT_ROUTES:
+            self._send(200, [("Content-Type", "text/html; charset=utf-8")],
+                       CONSENT_ROUTES[self.path].encode())
         elif self.path in BROWSER_ROUTES:
             content_type, headers, body = BROWSER_ROUTES[self.path]
             self._send(200, [("Content-Type", content_type), *headers], body.encode())
@@ -154,6 +198,8 @@ class LocalServerTest(ServerMixin, unittest.TestCase):
         self.assertIn("Scripts: 6 (3 external, 2 inline, 1 preload, 2 not executed)", text)
         self.assertIn("Cookies: 4", text)
         self.assertIn("set by the 302 response from", text)
+        self.assertIn("Banner: not checked; that needs --browser", text)
+        self.assertIn("Tracking cookies set without consent: 0 of 4", text)
 
     def test_cli_json(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -218,6 +264,157 @@ class BrowserModeTest(ServerMixin, unittest.TestCase):
         self.assertIn("Cookies: 3 (1 set by JavaScript)", text)
         self.assertIn("set by JavaScript", text)
         self.assertIn("Nothing was clicked", text)
+
+
+class ConsentScanTest(ServerMixin, unittest.TestCase):
+    """Runs the banner check in a real Chromium against local pages."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from playwright.sync_api import Error, sync_playwright
+        except ImportError:
+            raise unittest.SkipTest("Playwright is not installed")
+        cls.error = Error
+        cls.start_server()
+        cls.pw = sync_playwright().start()
+        try:
+            cls.browser = cls.pw.chromium.launch()
+        except Error as err:
+            cls.pw.stop()
+            super().tearDownClass()
+            raise unittest.SkipTest(f"Chromium unavailable: {err.message.splitlines()[0]}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        super().tearDownClass()
+
+    def scan(self, path):
+        page = self.browser.new_page()
+        try:
+            page.goto(self.base + path, wait_until="load")
+            results, tcf = consent.scan_page(page, self.error)
+            return consent.summarize(results, tcf, [f.url for f in page.frames])
+        finally:
+            page.close()
+
+    def test_fixed_banner(self):
+        check = self.scan("/c/banner")
+        self.assertTrue(check.banner)
+        self.assertEqual((check.frame, check.element, check.overlay), (None, "div#cookie-bar", True))
+        self.assertEqual((check.accept, check.reject, check.settings),
+                         (["Accept all"], ["Reject all"], ["Manage preferences"]))
+        self.assertTrue(check.text.startswith("We use cookies"))
+
+    def test_hidden_banner_is_not_shown(self):
+        self.assertFalse(self.scan("/c/hidden").banner)
+
+    def test_footer_cookie_links_are_not_a_banner(self):
+        self.assertFalse(self.scan("/c/footer").banner)
+
+    def test_banner_in_iframe(self):
+        check = self.scan("/c/iframe")
+        self.assertTrue(check.banner)
+        self.assertEqual((check.frame, check.element), (self.base + "/c/frame-banner", "body"))
+        self.assertEqual((check.accept, check.reject, check.settings), (["I agree"], [], ["Settings"]))
+
+    def test_banner_in_shadow_root(self):
+        check = self.scan("/c/shadow")
+        self.assertTrue(check.banner)
+        self.assertEqual((check.accept, check.reject), (["Accept"], ["Decline"]))
+
+    def test_known_consent_manager_markup(self):
+        check = self.scan("/c/known")
+        self.assertTrue(check.banner)
+        self.assertEqual((check.cmp, check.element, check.accept),
+                         ("Cookiebot", "div#CybotCookiebotDialog", []))
+
+    def test_tcf_state_and_hidden_consent_manager(self):
+        check = self.scan("/c/tcf")
+        self.assertFalse(check.banner)
+        self.assertEqual(check.cmp, "OneTrust")
+        self.assertEqual(check.tcf, {"responded": True, "gdprApplies": False,
+                                     "eventStatus": "tcloaded", "cmpId": 28})
+
+
+class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.start_server()
+        try:
+            cls.report = si.inspect_page_browser(cls.base + "/c/banner", settle=5)
+        except si.BrowserError as err:
+            super().tearDownClass()
+            raise unittest.SkipTest(f"browser mode unavailable: {err}")
+
+    def test_tracking_cookies_flagged(self):
+        cookies = {c.name: c for c in self.report.cookies}
+        ga = cookies["_ga"]
+        self.assertEqual((ga.category, ga.vendor, ga.tracking_without_consent),
+                         ("analytics", "Google Analytics", True))
+        self.assertTrue(cookies["_gid"].tracking_without_consent)
+        optanon = cookies["OptanonConsent"]
+        self.assertEqual((optanon.category, optanon.tracking), ("functional", False))
+        self.assertIsNone(cookies["prefs"].category)
+        self.assertTrue(self.report.consent.banner)
+        self.assertEqual(self.report.consent.tracking_without_consent, 2)
+
+    def test_cli_text(self):
+        with mock.patch.object(si, "inspect_page_browser", return_value=self.report), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(si.main(["--browser", self.base + "/c/banner"]), 0)
+        text = out.getvalue()
+        self.assertIn("Cookies: 4 (4 set by JavaScript, 2 tracking)", text)
+        self.assertIn("[TRACKING: analytics (Google Analytics), set without consent]", text)
+        self.assertIn("[functional (OneTrust)]", text)
+        self.assertIn("Banner: shown, in the page itself as an overlay", text)
+        self.assertIn('buttons: accept "Accept all"; reject "Reject all"; settings "Manage preferences"', text)
+        self.assertIn("Tracking cookies set without consent: 2 of 4", text)
+        self.assertIn("Not classified: 1 (0 third-party)", text)
+
+    def test_cli_json(self):
+        with mock.patch.object(si, "inspect_page_browser", return_value=self.report), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            si.main(["--browser", "--json", self.base + "/c/banner"])
+        data = json.loads(out.getvalue())
+        self.assertTrue(data["consent"]["banner"])
+        self.assertEqual(data["consent"]["tracking_without_consent"], 2)
+        self.assertEqual(sorted(c["name"] for c in data["cookies"] if c["tracking_without_consent"]),
+                         ["_ga", "_gid"])
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_known_names(self):
+        self.assertEqual(consent.classify_cookie("_ga", "example.com"), ("analytics", "Google Analytics"))
+        self.assertEqual(consent.classify_cookie("_ga_ABC123", "example.com")[0], "analytics")
+        self.assertEqual(consent.classify_cookie("IDE", "doubleclick.net")[0], "marketing")
+        self.assertEqual(consent.classify_cookie("OptanonConsent", "example.com"), ("functional", "OneTrust"))
+
+    def test_generic_names_count_only_on_the_vendors_domain(self):
+        self.assertEqual(consent.classify_cookie("fr", "example.fr"), (None, None))
+        self.assertEqual(consent.classify_cookie("fr", "facebook.com")[0], "marketing")
+        self.assertEqual(consent.classify_cookie("uid", "example.com"), (None, None))
+
+    def test_distinctive_name_counts_on_any_domain(self):
+        self.assertEqual(consent.classify_cookie("_fbp", "example.com"), ("marketing", "Facebook"))
+
+    def test_tracker_domain_fallback(self):
+        self.assertEqual(consent.classify_cookie("zzq", "ib.adnxs.com"), ("marketing", "Xandr"))
+
+    def test_additions_override_the_database(self):
+        self.assertEqual(consent.classify_cookie("_hjSessionUser_123", "example.com"), ("analytics", "Hotjar"))
+        self.assertEqual(consent.classify_cookie("cto_bundle", "example.com"), ("marketing", "Criteo"))
+
+    def test_short_prefixes_are_ignored(self):
+        self.assertEqual(consent.classify_cookie("_session", "example.com"), (None, None))
+        self.assertEqual(consent.classify_cookie("captcha_ok", "example.com"), (None, None))
+
+    def test_deleting_a_tracking_cookie_is_not_flagged(self):
+        c = si.parse_set_cookie("_ga=; Max-Age=0; Path=/", "https://example.com/", 200, "example.com")
+        self.assertTrue(c.tracking)
+        self.assertFalse(c.tracking_without_consent)
 
 
 class MergeScriptsTest(unittest.TestCase):

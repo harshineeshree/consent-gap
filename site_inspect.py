@@ -15,17 +15,21 @@ and cookies set through document.cookie are not seen.
 --browser loads the page in headless Chromium instead. It reports every
 script requested by every frame, marking the ones injected at runtime, and
 the final cookie jar, marking the cookies JavaScript set. Nothing is
-clicked, so it shows what a site loads before any consent choice. It needs:
+clicked, so it shows what a site loads before any consent choice. It also
+checks whether a cookie consent banner is on screen. It needs:
 
     python -m pip install playwright
     python -m playwright install chromium
+
+Both modes classify cookies (consent.py, from the Open Cookie Database) and
+flag every analytics or marketing cookie as set without consent, since the
+tool never clicks anything.
 """
 
 from __future__ import annotations
 
 import argparse
 import http.client
-import ipaddress
 import json
 import re
 import ssl
@@ -40,6 +44,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar, http2time
+
+from consent import (TRACKING_CATEGORIES, ConsentCheck, classify_cookie, scan_page,
+                     site_of, summarize)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -101,6 +108,10 @@ class Cookie:
     set_by: str | None         # URL of the response that sent it; None if JavaScript set it
     status: int | None
     source: str = "http"       # http | javascript
+    category: str | None = None  # analytics | marketing | functional | security | ...; None if unknown
+    vendor: str | None = None
+    tracking: bool = False     # analytics or marketing
+    tracking_without_consent: bool = False  # set while no consent had been given
 
 
 @dataclass
@@ -114,6 +125,7 @@ class Report:
     scripts: list[Script]
     cookies: list[Cookie]
     mode: str = "static"       # static | browser
+    consent: ConsentCheck | None = None  # browser mode only
 
 
 # ---------------------------------------------------------------- fetching
@@ -263,24 +275,6 @@ def collect_scripts(html: str, page_url: str) -> list[Script]:
     return scripts
 
 
-# A few second-level labels under country TLDs (co.uk, com.au, ac.in, ...).
-_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go"}
-
-
-def site_of(host: str) -> str:
-    """Approximate the registrable domain: www.bbc.co.uk -> bbc.co.uk.
-    A heuristic, not the full public-suffix list."""
-    host = host.lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-        return host
-    except ValueError:
-        pass
-    labels = host.split(".")
-    keep = 3 if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL else 2
-    return ".".join(labels[-keep:])
-
-
 def _third_party(url: str, page_host: str) -> bool | None:
     host = urllib.parse.urlsplit(url).hostname
     if not host:  # data:, blob:, javascript:
@@ -296,6 +290,15 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 def _iso(timestamp: float) -> str:
     timestamp = min(max(timestamp, 0), 253402300799)  # keep within 1970..9999
     return (_EPOCH + timedelta(seconds=int(timestamp))).isoformat()
+
+
+def _classified(cookie: Cookie) -> Cookie:
+    """Fill in category and vendor. The tool never clicks anything, so no
+    consent is ever given: every tracking cookie it sees was set without it."""
+    cookie.category, cookie.vendor = classify_cookie(cookie.name, cookie.domain)
+    cookie.tracking = cookie.category in TRACKING_CATEGORIES
+    cookie.tracking_without_consent = cookie.tracking and not cookie.deleted
+    return cookie
 
 
 def parse_set_cookie(header: str, url: str, status: int, page_host: str,
@@ -329,7 +332,7 @@ def parse_set_cookie(header: str, url: str, status: int, page_host: str,
         expires_at = http2time(attrs["expires"])  # None if unparseable: a session cookie
 
     same_site = attrs.get("samesite") or None
-    return Cookie(
+    return _classified(Cookie(
         name=name.strip(),
         value=value.strip(),
         domain=domain,
@@ -344,7 +347,7 @@ def parse_set_cookie(header: str, url: str, status: int, page_host: str,
         third_party=site_of(domain) != site_of(page_host),
         set_by=url,
         status=status,
-    )
+    ))
 
 
 # ----------------------------------------------------------------- browser
@@ -395,6 +398,12 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                     except PlaywrightError:  # pages that poll never go idle: report what loaded
                         break
 
+                banner_scan, tcf = scan_page(page, PlaywrightError)
+                if not any(r["found"] for r in banner_scan):
+                    page.wait_for_timeout(1500)  # some consent managers show the banner late
+                    banner_scan, tcf = scan_page(page, PlaywrightError)
+                frame_urls = [f.url for f in page.frames]
+
                 page_url = page.url
                 try:
                     static_html = main.text()
@@ -444,7 +453,10 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                             collect_scripts(rendered_html, page_url),
                             loaded, statuses, failed, page_host)
     cookies = jar_cookies(jar, set_cookies, page_host)
-    return Report(url, page_url, status, content_type, False, hops, scripts, cookies, "browser")
+    consent = summarize(banner_scan, tcf, [u for u, _ in loaded] + frame_urls)
+    consent.tracking_without_consent = sum(c.tracking_without_consent for c in cookies)
+    return Report(url, page_url, status, content_type, False, hops, scripts, cookies,
+                  "browser", consent)
 
 
 def merge_scripts(static: list[Script], rendered: list[Script],
@@ -497,7 +509,7 @@ def jar_cookies(jar: list[dict], set_cookies: list[tuple[str, str, int]],
         domain = jc["domain"].lstrip(".").lower()
         http = from_http.get((jc["name"], domain, jc["path"]))
         expires = jc.get("expires", -1)
-        cookies.append(Cookie(
+        cookies.append(_classified(Cookie(
             name=jc["name"],
             value=jc["value"],
             domain=domain,
@@ -513,7 +525,7 @@ def jar_cookies(jar: list[dict], set_cookies: list[tuple[str, str, int]],
             set_by=http.set_by if http else None,
             status=http.status if http else None,
             source="http" if http else "javascript",
-        ))
+        )))
     cookies.sort(key=lambda c: (c.third_party, c.domain, c.name))
     return cookies
 
@@ -554,7 +566,35 @@ def _lifetime(cookie: Cookie) -> str:
     return f"expires in {_duration(left)} ({cookie.expires[:10]})"
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _describe_tcf(tcf: dict) -> str:
+    if not tcf.get("responded"):
+        return "a consent manager answers TCF requests but did not reply"
+    applies = tcf.get("gdprApplies")
+    parts = ["GDPR applies to this visitor" if applies
+             else "the consent manager says GDPR does not apply to this visitor" if applies is False
+             else "GDPR status unknown"]
+    status = {"cmpuishown": "consent UI shown",
+              "tcloaded": "no consent UI shown",
+              "useractioncomplete": "it reports a choice was made, though nothing was clicked",
+              }.get(tcf.get("eventStatus"))
+    if status:
+        parts.append(status)
+    if tcf.get("cmpId") is not None:
+        parts.append(f"CMP id {tcf['cmpId']}")
+    return ", ".join(parts)
+
+
 def print_report(r: Report) -> None:
+    def print(line: str = "") -> None:  # page-supplied text must not drive the terminal
+        sys.stdout.write(_CONTROL_CHARS.sub("?", line) + "\n")
+
     browser = r.mode == "browser"
     print(f"Page: {r.url}" + ("  (browser mode)" if browser else ""))
     for hop in r.hops:
@@ -597,13 +637,18 @@ def print_report(r: Report) -> None:
     if not r.cookies:
         print("Cookies: none" if browser else "Cookies: none set by HTTP headers")
     else:
-        third = sum(c.third_party for c in r.cookies)
-        by_js = sum(c.source == "javascript" for c in r.cookies)
-        parts = ([f"{third} third-party"] if third else []) + ([f"{by_js} set by JavaScript"] if by_js else [])
+        counts = [(sum(c.third_party for c in r.cookies), "third-party"),
+                  (sum(c.source == "javascript" for c in r.cookies), "set by JavaScript"),
+                  (sum(c.tracking_without_consent for c in r.cookies), "tracking")]
+        parts = [f"{n} {what}" for n, what in counts if n]
         print(f"Cookies: {len(r.cookies)}" + (f" ({', '.join(parts)})" if parts else ""))
         for i, c in enumerate(r.cookies, 1):
-            value = c.value if len(c.value) <= 40 else c.value[:37] + "..."
-            print(f"  {i:>3}. {c.name}={value}" + ("  [third-party]" if c.third_party else ""))
+            tags = ["third-party"] if c.third_party else []
+            if c.tracking_without_consent:
+                tags.append(f"TRACKING: {c.category} ({c.vendor}), set without consent")
+            elif c.category:
+                tags.append(f"{c.category} ({c.vendor})")
+            print(f"  {i:>3}. {c.name}={_clip(c.value, 40)}" + (f"  [{', '.join(tags)}]" if tags else ""))
             where = f"{c.domain} (host only)" if c.host_only else f"{c.domain} and subdomains"
             attrs = [a for a, on in (("Secure", c.secure), ("HttpOnly", c.http_only),
                                      ("Partitioned", c.partitioned)) if on]
@@ -614,8 +659,46 @@ def print_report(r: Report) -> None:
             if c.source == "javascript":
                 print("       set by JavaScript")
             elif browser or len(r.hops) > 1:
-                set_by = c.set_by if len(c.set_by) <= 100 else c.set_by[:97] + "..."
-                print(f"       set by the {c.status} response from {set_by}")
+                print(f"       set by the {c.status} response from {_clip(c.set_by, 100)}")
+
+    print()
+    tracking = sum(c.tracking_without_consent for c in r.cookies)
+    check = r.consent
+    if check is None:
+        print("Consent check")
+        print("  Banner: not checked; that needs --browser")
+    else:
+        print("Consent check (nothing clicked, fresh browser profile)")
+        if check.banner:
+            where = "the page itself" if check.frame is None else f"an iframe from {check.frame}"
+            print(f"  Banner: shown, in {where}" + (" as an overlay" if check.overlay else ""))
+            if check.element:
+                print(f"    element: {check.element}")
+            if check.text:
+                print(f'    text:    "{_clip(check.text, 110)}"')
+            buttons = [f"{kind} " + " / ".join(f'"{label}"' for label in labels)
+                       for kind, labels in (("accept", check.accept), ("reject", check.reject),
+                                            ("settings", check.settings)) if labels]
+            if buttons:
+                print(f"    buttons: {'; '.join(buttons)}")
+            if check.accept and not check.reject:
+                print("    no reject button found next to the accept button")
+        else:
+            print("  Banner: none visible")
+        if check.cmp:
+            print(f"  Consent manager: {check.cmp}"
+                  + ("" if check.banner else " (loaded, but no banner on screen)"))
+        if check.tcf:
+            print(f"  IAB TCF: {_describe_tcf(check.tcf)}")
+    print(f"  Tracking cookies set without consent: {tracking} of {len(r.cookies)}")
+    unknown = [c for c in r.cookies if c.category is None]
+    if unknown:
+        third = sum(c.third_party for c in unknown)
+        print(f"  Not classified: {len(unknown)} ({third} third-party). The cookie list "
+              "covers common trackers only, so check these by hand.")
+    if check is not None and not check.banner:
+        print("  Many sites show a banner only to visitors from some countries; "
+              "this check ran from yours.")
 
     print()
     print(BROWSER_NOTE if browser else STATIC_NOTE)
