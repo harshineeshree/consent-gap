@@ -1,0 +1,394 @@
+"""Turn a site_inspect browser report into a DPDP consent report in Markdown.
+
+A page-load scan can show three things: whether tracking starts before
+consent, whether a notice is shown, and whether visitors can refuse. Those
+get a PASS or FAIL with the evidence. The duties a scan cannot observe are
+listed as CHECK BY HAND with what to look for.
+
+References are to the Digital Personal Data Protection Act, 2023 ("s.") and
+the Digital Personal Data Protection Rules, 2025 ("Rule").
+"""
+
+from __future__ import annotations
+
+import re
+import urllib.parse
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+
+PASS, FAIL, NOT_APPLICABLE, MANUAL = "PASS", "FAIL", "NOT APPLICABLE", "CHECK BY HAND"
+IN_FORCE = "13 May 2027"
+
+
+@dataclass
+class Finding:
+    title: str                   # the requirement, phrased as a test
+    reference: str               # where the duty comes from
+    result: str                  # PASS | FAIL | NOT APPLICABLE | CHECK BY HAND
+    outcome: str                 # one line for the results table
+    law: str                     # what the provision requires, in plain words
+    evidence: list[str] = field(default_factory=list)  # Markdown, one bullet each
+
+
+# ------------------------------------------------------------- escaping
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _md(text: str) -> str:
+    """Page-supplied text, shown as text: no HTML, links or emphasis."""
+    text = _CONTROL.sub(" ", text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"([\\`*_\[\]|#])", r"\\\1", text)
+
+
+def _code(text: str) -> str:
+    text = _CONTROL.sub(" ", text).replace("`", "'").replace("|", "\\|")
+    return f"`{text}`"
+
+
+def _host(url: str | None) -> str:
+    return (urllib.parse.urlsplit(url or "").hostname or url or "").lower()
+
+
+def _quote_list(labels: list[str]) -> str:
+    return " / ".join(f'"{_md(label)}"' for label in labels)
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _who_set(cookies) -> str:
+    third = sum(c.third_party for c in cookies)
+    by_script = sum(c.source == "javascript" for c in cookies)
+    parts = [f"{third} belong to third parties" if third else "All are first-party",
+             f"{by_script} were set by scripts on the page" if by_script else None,
+             f"{len(cookies) - by_script} by server responses" if by_script < len(cookies) else None]
+    return "; ".join(p for p in parts if p) + "."
+
+
+# --------------------------------------------------------------- checks
+
+def _tracking(r) -> Finding:
+    law = ("Personal data may be processed only with the person's consent or for a "
+           "legitimate use the Act lists (s.4(1)). Consent must be free, specific, informed, "
+           "unconditional and given by a clear affirmative action (s.6(1)). None of the "
+           "legitimate uses in s.7 covers analytics or advertising, so tracking has to wait "
+           "for consent.")
+    title, ref = "No tracking before consent", "s.4(1), s.6(1)"
+    tracking = [c for c in r.cookies if c.tracking_without_consent]
+    unknown = [c for c in r.cookies if c.category is None]
+    unknown_third = [c for c in unknown if c.third_party]
+
+    if tracking:
+        vendors = Counter(c.vendor for c in tracking)
+        named = ", ".join(f"{_md(v)} ({n})" for v, n in vendors.most_common(8))
+        evidence = [
+            f"{len(tracking)} of the {len(r.cookies)} cookies set during the visit are analytics "
+            "or advertising cookies. Nothing had been clicked, so no consent had been given.",
+            f"They come from {len(vendors)} companies: {named}"
+            + (", and others." if len(vendors) > 8 else "."),
+            _who_set(tracking),
+            "Appendix A lists every one.",
+        ]
+        if unknown:
+            evidence.append(f"{len(unknown)} more cookies are not in the cookie lists and were "
+                            "not counted (Appendix B).")
+        return Finding(title, ref, FAIL,
+                       f"{len(tracking)} tracking cookies from {len(vendors)} companies set "
+                       "before any choice", law, evidence)
+
+    if r.mode != "browser":
+        return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law,
+                       ["A static fetch cannot see cookies set by scripts. Run with --browser."])
+
+    evidence = [f"None of the {len(r.cookies)} cookies set during the visit is a known "
+                "analytics or advertising cookie."]
+    if unknown_third:
+        evidence.append(f"{len(unknown_third)} third-party cookies are not in the cookie lists "
+                        "(Appendix B). Third-party cookies are often trackers, so look them up "
+                        "before relying on this result.")
+        return Finding(title, ref, MANUAL,
+                       f"no known tracking cookies, but {len(unknown_third)} unidentified "
+                       "third-party cookies", law, evidence)
+    if unknown:
+        evidence.append(f"{len(unknown)} first-party cookies are not in the cookie lists "
+                        "(Appendix B).")
+    return Finding(title, ref, PASS, "no known tracking cookies before any choice", law, evidence)
+
+
+def _notice(r, tracking: Finding) -> Finding:
+    law = ("A request for consent must come with or after a notice telling the person what "
+           "personal data is collected and why, how to withdraw consent and raise grievances, "
+           "and how to complain to the Data Protection Board (s.5(1)). The Rules require that "
+           "notice to stand on its own, in clear and plain language (Rule 3).")
+    title, ref = "Notice shown before tracking starts", "s.5(1), Rule 3"
+    check = r.consent
+    if check is None:
+        return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law)
+
+    if check.banner:
+        where = "the page itself" if check.frame is None else f"an iframe from {_md(_host(check.frame))}"
+        evidence = [f"A consent banner was on screen in {where} before anything was clicked"
+                    + (", shown over the page." if check.overlay else ".")]
+        if check.text:
+            evidence.append(f"It begins: \"{_md(check.text[:300])}\"")
+        if tracking.result == FAIL:
+            evidence.append("Tracking had already started while it was waiting for an answer "
+                            "(requirement 1).")
+        evidence.append("Whether the notice says everything s.5(1) requires is requirement 4.")
+        return Finding(title, ref, PASS, "consent banner shown on page load", law, evidence)
+
+    evidence = ["No consent banner or other notice was visible after the page had loaded and "
+                "the network had gone quiet."]
+    if check.cmp:
+        evidence.append(f"The page loads a consent manager ({_md(check.cmp)}), but it showed "
+                        "nothing.")
+    if check.tcf and check.tcf.get("gdprApplies") is False:
+        evidence.append("Asked through the IAB TCF interface, the consent manager said GDPR does "
+                        "not apply to this visitor, which is why it stayed hidden. DPDP has its "
+                        "own consent rule and no such exception.")
+    if tracking.result == FAIL:
+        return Finding(title, ref, FAIL, "no banner or notice, yet tracking started", law, evidence)
+    if tracking.result == MANUAL:
+        return Finding(title, ref, MANUAL, "no banner; depends on the unidentified cookies",
+                       law, evidence)
+    evidence.append("No tracking was seen, so nothing on page load needed a notice.")
+    return Finding(title, ref, PASS, "no tracking that needed a notice", law, evidence)
+
+
+def _refuse(r, tracking: Finding) -> Finding:
+    law = ("Consent must be free and unconditional (s.6(1)), so refusing has to be a real "
+           "option. The Act also requires withdrawing consent to be as easy as giving it "
+           "(s.6(4)).")
+    title, ref = "Visitors can refuse as easily as accept", "s.6(1), s.6(4)"
+    check = r.consent
+    if check is None:
+        return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law)
+
+    if not check.banner:
+        if tracking.result == FAIL:
+            return Finding(title, ref, FAIL, "no banner, so no way to refuse the tracking", law,
+                           ["No banner appeared, so visitors had no way to refuse the tracking "
+                            "in requirement 1."])
+        if tracking.result == MANUAL:
+            return Finding(title, ref, MANUAL, "no banner; depends on the unidentified cookies",
+                           law)
+        return Finding(title, ref, NOT_APPLICABLE, "no banner and no tracking", law,
+                       ["No consent was requested and no tracking was seen."])
+
+    buttons = [f"{kind} {_quote_list(labels)}" for kind, labels in
+               (("accept", check.accept), ("reject", check.reject), ("settings", check.settings))
+               if labels]
+    found = f"Buttons found on the banner: {'; '.join(buttons)}." if buttons else None
+    if check.reject:
+        return Finding(title, ref, PASS, "the banner has a reject option", law,
+                       [found, "Whether it is as prominent as the accept button (size, colour, "
+                               "position) needs a person to judge."])
+    if check.accept:
+        return Finding(title, ref, FAIL, "accept button but no way to refuse on the banner", law,
+                       [found, "No button to refuse was found next to the accept button. "
+                               "Refusing takes extra steps through settings, if it is possible "
+                               "at all."])
+    return Finding(title, ref, MANUAL, "banner found, but its buttons could not be read", law,
+                   ["The banner was recognised from the consent manager's markup, but its "
+                    "buttons could not be read (they may be in a closed shadow root)."])
+
+
+def _manual(r, tracking: Finding) -> list[Finding]:
+    check = r.consent
+    content = ["Open the banner and its linked privacy notice, and check each of those points "
+               "is covered in plain language."]
+    if check is not None and check.text:
+        content.append(f"Start of the banner text, for reference: \"{_md(check.text[:300])}\"")
+    children = ["Decide whether children use the site. If they do, tracking, behavioural "
+                "monitoring and targeted advertising aimed at them are banned outright, and "
+                "processing their data needs verifiable parental consent."]
+    if tracking.result == FAIL:
+        children.append(f"This scan found {sum(c.tracking_without_consent for c in r.cookies)} "
+                        "tracking cookies; on a site children use, those would fall under the "
+                        "s.9(3) ban. Breaching the children's provisions carries a penalty of up "
+                        "to ₹200 crore (Schedule, item 3).")
+    return [
+        Finding("The notice says everything required", "s.5(1), s.6(3), Rule 3", MANUAL,
+                "read the banner and its linked notice",
+                "The notice must say what personal data is collected and for which purposes, "
+                "how to withdraw consent (s.6(4)) and seek redress of grievances (s.13), and how "
+                "to complain to the Data Protection Board (s.5(1)). It must stand on its own in "
+                "clear and plain language (s.6(3), Rule 3).", content),
+        Finding("Notice offered in English or a scheduled language", "s.5(3), s.6(3)", MANUAL,
+                "check the language options",
+                "Visitors must have the option to read the notice and the consent request in "
+                "English or a language listed in the Eighth Schedule to the Constitution.",
+                ["Check the banner and notice for a language choice."]),
+        Finding("Withdrawing is as easy as consenting", "s.6(4)", MANUAL,
+                "accept, then try to withdraw",
+                "Withdrawing consent must be as easy as giving it.",
+                ["Accept, then check that a link reopens the choices and that withdrawing takes "
+                 "no more steps than accepting did."]),
+        Finding("Contact for privacy questions and complaints", "s.6(3), s.8(9), s.8(10)", MANUAL,
+                "look for the contact and grievance details",
+                "The consent request must give contact details of a Data Protection Officer or "
+                "another authorised person (s.6(3)). The site must publish that contact (s.8(9)) "
+                "and run an effective grievance mechanism (s.8(10)).",
+                ["Check the banner and privacy notice for a named contact and a way to raise "
+                 "complaints."]),
+        Finding("No tracking or targeted ads aimed at children", "s.9(1), s.9(3)", MANUAL,
+                "decide whether children use the site",
+                "Children's data needs verifiable parental consent (s.9(1)); tracking, "
+                "behavioural monitoring and targeted advertising directed at children are "
+                "banned (s.9(3)).", children),
+    ]
+
+
+def check(r) -> list[Finding]:
+    tracking = _tracking(r)
+    return [tracking, _notice(r, tracking), _refuse(r, tracking)] + _manual(r, tracking)
+
+
+# --------------------------------------------------------------- report
+
+def _summary(r, findings: list[Finding]) -> list[str]:
+    site = _md(_host(r.final_url))
+    tracking_f, notice_f, refuse_f = findings[:3]
+    tracking = [c for c in r.cookies if c.tracking_without_consent]
+    check_ = r.consent
+    paragraphs, fixes = [], []
+
+    if tracking_f.result == FAIL:
+        vendors = Counter(c.vendor for c in tracking)
+        names = _and([_md(v) for v, _ in vendors.most_common(5)])
+        companies = (f"{len(vendors)} companies ({names})" if len(vendors) <= 5
+                     else f"{len(vendors)} companies, including {names},")
+        if len(vendors) == 1:
+            companies = names
+        text = (f"{site} starts tracking visitors before asking for their consent. As soon as "
+                f"the page loaded, it set {len(tracking)} tracking cookies from {companies} "
+                "without anything being clicked.")
+        fixes.append("Hold back analytics and advertising tags until the visitor agrees.")
+        if check_ is not None and not check_.banner:
+            text += " No cookie banner or consent request appeared at all."
+            if check_.tcf and check_.tcf.get("gdprApplies") is False:
+                tool = _md(check_.cmp) if check_.cmp else "its consent manager"
+                text += (f" The site's consent tool ({tool}) decided that GDPR does not apply to "
+                         "this visitor and stayed hidden. DPDP has no such exception: if "
+                         "visitors in India get the same treatment, they are tracked with no "
+                         "notice and no choice.")
+                fixes.append("Configure the consent tool to ask visitors in India too, not "
+                             "only those covered by GDPR.")
+            else:
+                fixes.append("Show a consent notice before any tracking starts, saying what "
+                             "data is collected and why.")
+        elif check_ is not None:
+            text += " A consent banner does appear, but the tracking has already started by then."
+        paragraphs.append(text)
+
+    if check_ is not None and check_.banner and refuse_f.result == FAIL:
+        offer = f"{_quote_list(check_.accept)} with no way to refuse, so visitors cannot freely say no."
+        if tracking_f.result == FAIL:
+            paragraphs.append(f"The banner offers {offer}")
+        else:
+            paragraphs.append(f"{site} set no known tracking cookies on first load and shows a "
+                              f"consent banner, but the banner offers {offer}")
+        fixes.append("Add a reject button on the banner that is as easy to use as accept.")
+
+    automated = findings[:3]
+    if not any(f.result == FAIL for f in automated):
+        if all(f.result in (PASS, NOT_APPLICABLE) for f in automated):
+            paragraphs.append(f"On first load, {site} set no known tracking cookies"
+                              + (" and showed a consent banner with a reject option"
+                                 if check_ is not None and check_.banner and check_.reject
+                                 else "")
+                              + ". It passed every automated check.")
+        else:
+            paragraphs.append(f"{site} set no known tracking cookies on first load, but some "
+                              "automated checks could not be settled; see the results below.")
+
+    counts = Counter(f.result for f in automated)
+    manual = sum(f.result == MANUAL for f in findings)
+    tally = (f"**Automated checks: {counts[FAIL]} failed, {counts[PASS]} passed"
+             + (f", {counts[NOT_APPLICABLE]} not applicable" if counts[NOT_APPLICABLE] else "")
+             + f". {manual} need a person to check.**")
+    lines = [*paragraphs, ""]
+    if fixes:
+        lines += ["What to fix:", "", *[f"- {fix}" for fix in fixes], ""]
+    return lines + [tally]
+
+
+def render(r, findings: list[Finding], scanned_at: datetime) -> str:
+    site = _md(_host(r.final_url))
+    out = [f"# DPDP consent report: {site}", ""]
+    ended = "" if r.final_url == r.url else f", which ended at {_md(r.final_url)}"
+    out += [f"- **Page scanned:** {_md(r.url)}{ended}",
+            f"- **When:** {scanned_at:%Y-%m-%d %H:%M} UTC",
+            "- **How:** " + ("headless Chromium with a fresh profile; nothing was clicked"
+                             if r.mode == "browser" else "static fetch without a browser"),
+            "- **From:** the scanner's own location. Many sites decide by country whether to "
+            "show a banner, so run this from India to see what visitors in India get.", ""]
+
+    out += ["## Summary", "", *_summary(r, findings), ""]
+    out += [f"> **When this applies.** The DPDP Act covers anyone processing the personal data "
+            "of people in India, including from abroad when offering them goods or services "
+            f"(s.3(b)). The notice and consent duties checked here take effect on {IN_FORCE}, "
+            "18 months after the DPDP Rules were notified in November 2025. Until then a FAIL "
+            "shows what has to change by that date.",
+            ">",
+            "> **Penalties.** Breaching the notice or consent provisions can cost up to ₹50 crore "
+            "(Schedule, item 7); the children's provisions up to ₹200 crore (item 3).",
+            ">",
+            "> **Not legal advice.** This is an automated technical check of one page load.", ""]
+
+    out += ["## Results", "", "| # | Requirement | DPDP reference | Result | Finding |",
+            "|---|---|---|---|---|"]
+    for i, f in enumerate(findings, 1):
+        out.append(f"| {i} | {f.title} | {f.reference} | **{f.result}** | {f.outcome} |")
+    out.append("")
+
+    out += ["## Evidence", ""]
+    for i, f in enumerate(findings, 1):
+        out += [f"### {i}. {f.title}: {f.result}", "", f"*What the law requires:* {f.law}", ""]
+        out += [f"- {line}" for line in f.evidence if line]
+        out.append("")
+
+    scripts = r.scripts
+    third = sum(1 for s in scripts if s.third_party)
+    injected = sum("injected" in s.flags for s in scripts)
+    out += ["## Other observations", "",
+            f"- {len(scripts)} scripts ran or loaded, {third} of them from third parties; "
+            f"{injected} were added by other scripts after the page arrived.",
+            f"- {len(r.cookies)} cookies were set in total, "
+            f"{sum(c.third_party for c in r.cookies)} of them by third parties.", ""]
+
+    out += ["## How this was checked", "",
+            "- The page was loaded once in headless Chromium with an empty profile, so no "
+            "earlier consent was stored. Nothing was clicked. The scan waited for the page to "
+            "finish loading and the network to go quiet.",
+            "- A banner counts as shown when a visible element talks about cookies or consent "
+            "and holds an accept or reject button, or when a known consent manager's markup is "
+            "on screen. The page, open shadow roots and on-screen iframes are searched.",
+            "- Cookies are classified with the Open Cookie Database plus the lists in "
+            "consent.py. Analytics and advertising cookies count as tracking. Unknown cookies "
+            "are never counted as safe.",
+            "- One page load cannot show what happens after a choice, on other pages, when "
+            "logged in, or in forms.", ""]
+
+    tracking = [c for c in r.cookies if c.tracking_without_consent]
+    if tracking:
+        out += ["## Appendix A: tracking cookies set before consent", "",
+                "| Cookie | Company | Type | Domain | Set by |", "|---|---|---|---|---|"]
+        for c in sorted(tracking, key=lambda c: (c.vendor or "", c.name)):
+            set_by = "a script on the page" if c.source == "javascript" else _md(_host(c.set_by))
+            out.append(f"| {_code(c.name)} | {_md(c.vendor or '')} | {c.category} | "
+                       f"{_md(c.domain)} | {set_by} |")
+        out.append("")
+    unknown = [c for c in r.cookies if c.category is None]
+    if unknown:
+        out += ["## Appendix B: cookies not in the cookie lists", "",
+                "| Cookie | Domain | Third-party | Set by |", "|---|---|---|---|"]
+        for c in sorted(unknown, key=lambda c: (not c.third_party, c.domain, c.name)):
+            set_by = "a script on the page" if c.source == "javascript" else _md(_host(c.set_by))
+            out.append(f"| {_code(c.name)} | {_md(c.domain)} | "
+                       f"{'yes' if c.third_party else 'no'} | {set_by} |")
+        out.append("")
+    return "\n".join(out)

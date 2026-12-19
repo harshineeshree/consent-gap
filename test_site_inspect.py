@@ -4,8 +4,10 @@ import contextlib
 import gzip
 import io
 import json
+import os
 import ssl
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -13,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import consent
+import dpdp
 import site_inspect as si
 
 PAGE = """<!doctype html><html><head>
@@ -383,6 +386,105 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
         self.assertEqual(data["consent"]["tracking_without_consent"], 2)
         self.assertEqual(sorted(c["name"] for c in data["cookies"] if c["tracking_without_consent"]),
                          ["_ga", "_gid"])
+
+    def test_dpdp_report_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "report.md")
+            with mock.patch.object(si, "inspect_page_browser", return_value=self.report) as browser, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(si.main(["--dpdp", path, self.base + "/c/banner"]), 0)
+            browser.assert_called_once()  # --dpdp turns on browser mode by itself
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        self.assertIn("1 failed, 2 passed, 5 to check by hand", out.getvalue())
+        self.assertIn("# DPDP consent report: 127.0.0.1", text)
+        self.assertIn("| 1 | No tracking before consent | s.4(1), s.6(1) | **FAIL** |", text)
+        self.assertIn("| 2 | Notice shown before tracking starts | s.5(1), Rule 3 | **PASS** |", text)
+        self.assertIn("| 3 | Visitors can refuse as easily as accept | s.6(1), s.6(4) | **PASS** |", text)
+        self.assertIn("A consent banner does appear, but the tracking has already started by then.", text)
+        self.assertIn("₹50 crore", text)
+
+    def test_dpdp_and_json_cannot_combine(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            si.main(["--dpdp", "-", "--json", self.base + "/c/banner"])
+
+
+def make_cookie(name, domain="www.example.com", third_party=False):
+    return si._classified(si.Cookie(
+        name=name, value="1", domain=domain, host_only=True, path="/", expires=None,
+        deleted=False, secure=False, http_only=False, same_site=None, partitioned=False,
+        third_party=third_party, set_by=None, status=None, source="javascript"))
+
+
+def make_report(cookies, check=None, mode="browser"):
+    return si.Report("https://example.com", "https://www.example.com/", 200, "text/html", False,
+                     [si.Hop("https://www.example.com/", 200, [])], [], cookies, mode, check)
+
+
+def banner(accept=(), reject=(), text="We use cookies to measure traffic and show ads."):
+    return consent.ConsentCheck(True, None, None, "div#cookies", text, list(accept), list(reject),
+                                ["Settings"], True, None)
+
+
+class DpdpTest(unittest.TestCase):
+    def results(self, report):
+        return [f.result for f in dpdp.check(report)]
+
+    def markdown(self, report):
+        from datetime import datetime, timezone
+        return dpdp.render(report, dpdp.check(report), datetime(2026, 12, 19, tzinfo=timezone.utc))
+
+    def test_tracking_with_no_banner_because_gdpr_does_not_apply(self):
+        check = consent.ConsentCheck(False, "Sourcepoint", None, None, None,
+                                     tcf={"responded": True, "gdprApplies": False,
+                                          "eventStatus": "tcloaded", "cmpId": 6})
+        report = make_report([make_cookie("_ga"), make_cookie("IDE", "doubleclick.net", True),
+                              make_cookie("uuid2", "adnxs.com", True), make_cookie("prefs")], check)
+        self.assertEqual(self.results(report), [dpdp.FAIL] * 3 + [dpdp.MANUAL] * 5)
+        text = self.markdown(report)
+        self.assertIn("www.example.com starts tracking visitors before asking for their consent", text)
+        self.assertIn("3 tracking cookies from 3 companies (Google Analytics, "
+                      "DoubleClick/Google Marketing and Xandr) without", text)
+        self.assertIn("- 2 belong to third parties; 3 were set by scripts on the page.", text)
+        self.assertIn("decided that GDPR does not apply to this visitor", text)
+        self.assertIn("- Configure the consent tool to ask visitors in India too", text)
+        self.assertIn("**Automated checks: 3 failed, 0 passed. 5 need a person to check.**", text)
+        self.assertIn("## Appendix A: tracking cookies set before consent", text)
+        self.assertIn("| `IDE` |", text)
+        self.assertIn("## Appendix B: cookies not in the cookie lists", text)
+
+    def test_banner_without_reject(self):
+        report = make_report([make_cookie("prefs")], banner(accept=["Consent and continue"]))
+        self.assertEqual(self.results(report)[:3], [dpdp.PASS, dpdp.PASS, dpdp.FAIL])
+        self.assertIn('www.example.com set no known tracking cookies on first load and shows a consent '
+                      'banner, but the banner offers "Consent and continue" with no way to refuse',
+                      self.markdown(report))
+
+    def test_everything_automated_passes(self):
+        report = make_report([make_cookie("OptanonConsent")], banner(["Accept"], ["Reject all"]))
+        self.assertEqual(self.results(report)[:3], [dpdp.PASS] * 3)
+        self.assertIn("It passed every automated check.", self.markdown(report))
+
+    def test_unidentified_third_party_cookies_need_a_person(self):
+        report = make_report([make_cookie("zz", "unknown-ads.example", True)],
+                             consent.ConsentCheck(False, None, None, None, None))
+        self.assertEqual(self.results(report)[:3], [dpdp.MANUAL] * 3)
+
+    def test_no_banner_and_no_tracking(self):
+        report = make_report([make_cookie("prefs")], consent.ConsentCheck(False, None, None, None, None))
+        self.assertEqual(self.results(report)[:3], [dpdp.PASS, dpdp.PASS, dpdp.NOT_APPLICABLE])
+
+    def test_static_scan_cannot_judge_the_banner(self):
+        report = make_report([make_cookie("_ga")], None, mode="static")
+        self.assertEqual(self.results(report)[:3], [dpdp.FAIL, dpdp.MANUAL, dpdp.MANUAL])
+
+    def test_page_text_is_escaped(self):
+        report = make_report([make_cookie("a|b")],
+                             banner(["Accept"], ["Reject"], text="<script>x()</script> | *cookies*"))
+        text = self.markdown(report)
+        self.assertNotIn("<script>", text)
+        self.assertIn("&lt;script&gt;x()&lt;/script&gt; \\| \\*cookies\\*", text)
+        self.assertIn("| `a\\|b` |", text)
 
 
 class ClassifyTest(unittest.TestCase):

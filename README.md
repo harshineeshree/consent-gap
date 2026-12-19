@@ -8,6 +8,7 @@ before the visitor made any consent choice.
 python site_inspect.py example.com              # static fetch, standard library only
 python site_inspect.py example.com --browser    # headless Chromium, with the banner check
 python site_inspect.py example.com --json       # machine-readable report
+python site_inspect.py example.com --dpdp report.md   # DPDP consent report (Markdown)
 ```
 
 ## Two modes
@@ -79,6 +80,36 @@ country whether to show a banner, so results elsewhere will differ.
 | www.spiegel.de | yes, Sourcepoint iframe; accept and settings, no reject | 0 of 4 |
 | www.lemonde.fr | yes, page overlay; accept, reject and settings | 0 of 10 |
 
+## DPDP report
+
+`--dpdp FILE` turns the browser findings into a report against India's
+Digital Personal Data Protection Act, 2023 and the DPDP Rules, 2025, written
+as Markdown (`-` prints it). It opens with a plain-English summary of what
+the site does wrong and what to fix, then gives each requirement a result
+with the evidence behind it:
+
+| Requirement | Reference | How it is decided |
+|---|---|---|
+| No tracking before consent | s.4(1), s.6(1) | tracking cookies set on page load |
+| Notice shown before tracking starts | s.5(1), Rule 3 | banner on screen, or tracking with none |
+| Visitors can refuse as easily as accept | s.6(1), s.6(4) | a reject button next to accept |
+| The notice says everything required | s.5(1), s.6(3), Rule 3 | check by hand |
+| Notice in English or a scheduled language | s.5(3), s.6(3) | check by hand |
+| Withdrawing is as easy as consenting | s.6(4) | check by hand |
+| Contact for privacy questions and complaints | s.6(3), s.8(9), s.8(10) | check by hand |
+| No tracking or targeted ads aimed at children | s.9(1), s.9(3) | check by hand |
+
+Results are PASS, FAIL, NOT APPLICABLE or CHECK BY HAND. A page-load scan
+cannot read a notice's wording, try withdrawing, or know whether children
+use a site, so those duties are never given a made-up result. A check also
+falls back to CHECK BY HAND when unidentified third-party cookies leave it
+open. Section references were checked against the text of the Act.
+
+The notice and consent duties take effect on 13 May 2027, 18 months after
+the Rules were notified, and the report says so: until then a FAIL shows
+what has to change by that date. It is an automated technical check, not
+legal advice.
+
 ## Install
 
 Tested with Python 3.12. Static mode needs nothing else. Browser mode needs
@@ -93,6 +124,7 @@ python -m playwright install chromium
 
 - `site_inspect.py`: fetching, both modes, the report and the command line
 - `consent.py`: cookie classification and the banner check
+- `dpdp.py`: the DPDP report
 - `data/`: the Open Cookie Database and its license
 - `test_site_inspect.py`: tests
 

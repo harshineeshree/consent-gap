@@ -4,6 +4,7 @@
     python site_inspect.py https://example.com
     python site_inspect.py example.com --json
     python site_inspect.py example.com --browser
+    python site_inspect.py example.com --dpdp report.md
 
 The default is a static fetch with the standard library only. It follows
 redirects, records each Set-Cookie header along the way (redirect hops and
@@ -44,7 +45,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar, http2time
+from pathlib import Path
 
+import dpdp
 from consent import (TRACKING_CATEGORIES, ConsentCheck, classify_cookie, scan_page,
                      site_of, summarize)
 
@@ -388,6 +391,12 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                 main = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
                 if main is None:
                     raise BrowserError("the navigation returned no response")
+                # Read the served HTML now: on heavy pages Chromium evicts response bodies
+                # from its buffer, so asking later can fail and make every script look injected.
+                try:
+                    static_html = main.text()
+                except PlaywrightError:
+                    static_html = ""
                 deadline = time.monotonic() + settle
                 for state in ("load", "networkidle"):
                     remaining = deadline - time.monotonic()
@@ -405,10 +414,6 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                 frame_urls = [f.url for f in page.frames]
 
                 page_url = page.url
-                try:
-                    static_html = main.text()
-                except PlaywrightError:
-                    static_html = ""
                 try:
                     rendered_html = page.content()
                 except PlaywrightError:  # the page is navigating away
@@ -718,7 +723,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait", type=float, default=10.0,
                         help="browser mode: most seconds to wait, after the HTML arrives, for "
                              "the page to finish loading and go quiet (default 10)")
+    parser.add_argument("--dpdp", metavar="FILE",
+                        help="write a DPDP Act consent report in Markdown to FILE ('-' for the "
+                             "screen); turns on --browser")
     args = parser.parse_args(argv)
+    if args.dpdp and args.json:
+        parser.error("--dpdp and --json cannot be combined")
+    if args.dpdp:
+        args.browser = True  # the banner checks need a browser
 
     url = args.url.strip()
     if "://" not in url:
@@ -743,6 +755,21 @@ def main(argv: list[str] | None = None) -> int:
                   "browser (or run: curl -I " + url + "), then retry.", file=sys.stderr)
         return 1
 
+    if args.dpdp:
+        findings = dpdp.check(report)
+        markdown = dpdp.render(report, findings, datetime.now(timezone.utc))
+        if args.dpdp == "-":
+            sys.stdout.flush()
+            if hasattr(sys.stdout, "buffer"):  # UTF-8 even when piped on Windows (₹ and quotes)
+                sys.stdout.buffer.write((markdown + "\n").encode("utf-8"))
+            else:
+                sys.stdout.write(markdown + "\n")
+        else:
+            Path(args.dpdp).write_text(markdown + "\n", encoding="utf-8")
+            counts = Counter(f.result for f in findings)
+            print(f"DPDP report written to {args.dpdp}: {counts[dpdp.FAIL]} failed, "
+                  f"{counts[dpdp.PASS]} passed, {counts[dpdp.MANUAL]} to check by hand.")
+        return 0
     if args.json:
         note = BROWSER_NOTE if report.mode == "browser" else STATIC_NOTE
         print(json.dumps({**asdict(report), "note": note}, indent=2))
