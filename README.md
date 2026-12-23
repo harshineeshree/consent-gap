@@ -9,6 +9,7 @@ python site_inspect.py example.com              # static fetch, standard library
 python site_inspect.py example.com --browser    # headless Chromium, with the banner check
 python site_inspect.py example.com --json       # machine-readable report
 python site_inspect.py example.com --dpdp report.md   # DPDP consent report (Markdown)
+python site_inspect.py example.com --browser --no-policy   # skip opening the privacy policy
 ```
 
 ## Two modes
@@ -93,17 +94,45 @@ with the evidence behind it:
 | No tracking before consent | s.4(1), s.6(1) | tracking cookies set on page load |
 | Notice shown before tracking starts | s.5(1), Rule 3 | banner on screen, or tracking with none |
 | Visitors can refuse as easily as accept | s.6(1), s.6(4) | a reject button next to accept |
-| The notice says everything required | s.5(1), s.6(3), Rule 3 | check by hand |
-| Notice in English or a scheduled language | s.5(3), s.6(3) | check by hand |
-| Withdrawing is as easy as consenting | s.6(4) | check by hand |
-| Contact for privacy questions and complaints | s.6(3), s.8(9), s.8(10) | check by hand |
-| No tracking or targeted ads aimed at children | s.9(1), s.9(3) | check by hand |
+| The notice says everything required | s.5(1), s.6(3), Rule 3 | the privacy policy mentions all five points |
+| Notice in English or a scheduled language | s.5(3), s.6(3) | the policy's languages |
+| Withdrawing is as easy as consenting | s.6(4) | FAIL only with no settings link and no withdrawal text |
+| Contact for privacy questions and complaints | s.6(3), s.8(9), s.8(10) | a privacy contact, a way to reach it, a grievance route |
+| No tracking or targeted ads aimed at children | s.9(1), s.9(3) | always by hand; the policy's age limit is evidence |
 
-Results are PASS, FAIL, NOT APPLICABLE or CHECK BY HAND. A page-load scan
-cannot read a notice's wording, try withdrawing, or know whether children
-use a site, so those duties are never given a made-up result. A check also
-falls back to CHECK BY HAND when unidentified third-party cookies leave it
-open. Section references were checked against the text of the Act.
+Results are PASS, FAIL, NOT APPLICABLE or CHECK BY HAND. A check never gets
+a made-up result: it falls back to CHECK BY HAND when unidentified
+third-party cookies leave it open, when the policy cannot be read, or when
+the page shows the browser almost no text (usually a block, where seeing no
+tracking proves nothing). Section references were checked against the text
+of the Act.
+
+### Privacy notice check
+
+Browser mode finds the privacy policy the page links to
+(`rel="privacy-policy"` first, then link text such as "Privacy policy",
+preferring the main policy to a product's), opens it in the same browser
+after the page's own cookies have been recorded, and follows one more link
+when it lands on a short summary page. It reads all the text, sections
+collapsed on screen included, and looks for:
+
+- the five points s.5(1) puts in a notice: what data is collected, why, how
+  to withdraw consent, how to raise a grievance with the site, and how to
+  complain to the Data Protection Board. "European Data Protection Board"
+  does not count, and a complaint to a regulator is not a grievance route.
+- a privacy contact (a Data Protection Officer, grievance officer, privacy
+  team or a `privacy@` style address) and a way to reach it
+- the policy's language and the languages it links to; a policy only in
+  English is left for a person, since whether that meets s.5(3) is not settled
+- what it says about children, and any age limit below DPDP's 18 (s.2(f))
+- a lasting cookie or privacy settings link outside the banner
+
+Finding a phrase shows a point is mentioned, not that it is explained well.
+A point counts as missing only when no wording of it appears, and the
+report quotes what it found so a reader can judge. The phrase checks read
+English only: a policy in another language fails the language row and
+leaves the rest to a person. PDFs, bot checks and pages that will not load
+are reported as unreadable. `--no-policy` skips the whole check.
 
 The notice and consent duties take effect on 13 May 2027, 18 months after
 the Rules were notified, and the report says so: until then a FAIL shows
@@ -124,6 +153,7 @@ python -m playwright install chromium
 
 - `site_inspect.py`: fetching, both modes, the report and the command line
 - `consent.py`: cookie classification and the banner check
+- `policy.py`: finding and reading the privacy policy
 - `dpdp.py`: the DPDP report
 - `data/`: the Open Cookie Database and its license
 - `test_site_inspect.py`: tests
@@ -138,7 +168,9 @@ The tests run against a local HTTP server. The browser tests start a real
 headless Chromium on local pages: banners fixed to the screen, hidden, in an
 iframe, in a shadow root, consent-manager markup without buttons, a TCF
 consent manager, and cookie links in a footer that must not count as a
-banner. They are skipped when Playwright or Chromium is missing.
+banner. Others serve privacy policies: a summary page leading to the full
+policy, a GDPR-style policy, a CAPTCHA, a policy in German and an empty app
+shell. They are skipped when Playwright or Chromium is missing.
 
 ## Limits
 
@@ -153,6 +185,9 @@ banner. They are skipped when Playwright or Chromium is missing.
   overwrote still shows as set by the server.
 - Ad-funded sites serve different ads on each load, so counts vary between
   runs, and some sites treat headless browsers differently.
+- The privacy notice check matches phrases. It can miss a point worded in an
+  unusual way and cannot judge clarity, so read the quotes it gives. It
+  reads one policy, not every notice a site has.
 
 ## License
 

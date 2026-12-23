@@ -16,6 +16,7 @@ from unittest import mock
 
 import consent
 import dpdp
+import policy
 import site_inspect as si
 
 PAGE = """<!doctype html><html><head>
@@ -93,6 +94,55 @@ root.innerHTML = '<div style="position:fixed;top:0;left:0;right:0;background:#ff
 }
 
 
+FILLER = ("<p>" + "Our shop sells books, music and films to readers across the country, with "
+          "delivery in two days and returns accepted for thirty days after purchase. " * 4 + "</p>")
+HOME_BANNER = """<div id="cookie-bar" style="position:fixed;bottom:0;left:0;right:0;background:#eee">
+  <p>We use cookies to measure traffic.</p>
+  <button>Accept</button> <button>Reject</button> <button>Manage cookies</button></div>"""
+
+POLICY_ROUTES = {  # path -> (extra headers, body)
+    # A home page whose privacy link leads to a short summary page, then to the full policy.
+    "/p/home": ([], f"""<!doctype html><html><body><main><h1>Shop</h1>{FILLER}</main>{HOME_BANNER}
+<footer><a href="/p/finance/loans/privacy-policy">Shop Finance Privacy Policy</a>
+<a href="/p/privacy">Privacy Policy</a> <a href="/p/privacy-settings">Privacy settings</a>
+<a href="#" onclick="return false">Cookie settings</a></footer></body></html>"""),
+    "/p/privacy": ([], """<!doctype html><html lang="en"><body><h1>Privacy at Shop</h1>
+<p>We care about your privacy.</p><a href="/p/full">Read our full privacy policy</a></body></html>"""),
+    "/p/full": ([("Set-Cookie", "policy_seen=1; Path=/")], f"""<!doctype html><html lang="en">
+<head><link rel="alternate" hreflang="hi" href="/p/full-hi"></head><body><h1>Privacy Policy</h1>
+<p>We collect your name, email address and device identifiers when you use the site.</p>
+<p>We use your personal data for the purposes of running your account and, with your consent,
+measuring traffic.</p>
+<details><summary>Your choices</summary><p>You can withdraw your consent at any time from the
+Cookie settings link at the bottom of every page.</p></details>
+<p>If you have a grievance, contact our Grievance Officer at grievance@shop.example.</p>
+<p>If we do not resolve it, you may complain to the Data Protection Board of India.</p>
+<p>We do not knowingly process data of children under 18 without verifiable consent of a parent
+or guardian.</p>{FILLER}</body></html>"""),
+    "/p/finance/loans/privacy-policy": ([], "<html lang='en'><body>Finance policy</body></html>"),
+    # A GDPR-style policy behind a banner with no reject button and no settings link.
+    "/p/gdpr-home": ([], f"""<!doctype html><html><body><main>{FILLER}</main>
+<div style="position:fixed;bottom:0;left:0;right:0;background:#eee"><p>We use cookies to
+personalise content and measure our traffic.</p><button>Accept and continue</button></div>
+<footer><a href="/p/gdpr">Privacy notice</a></footer></body></html>"""),
+    "/p/gdpr": ([], f"""<!doctype html><html lang="en-GB"><body><h1>Privacy notice</h1>
+<p>We collect information about you when you register, and use it for the purposes below.</p>
+<p>You have the right to lodge a complaint with the Information Commissioner's Office or the
+European Data Protection Board.</p><p>You can opt out of marketing emails at any time.</p>
+<p>Questions? Email <a href="mailto:privacy@shop.example">privacy@shop.example</a>.</p>
+<p>Our services are not intended for children under 13.</p>{FILLER}</body></html>"""),
+    "/p/bot-home": ([], f"""<!doctype html><html><head><link rel="privacy-policy" href="/p/bot">
+</head><body>{FILLER}</body></html>"""),
+    "/p/bot": ([], "<html><body>Please complete the CAPTCHA to continue.</body></html>"),
+    "/p/de-home": ([], f"""<!doctype html><html><body>{FILLER}
+<footer><a href="/p/de">Datenschutz</a> <a href="#">Datenschutz-Einstellungen</a></footer></body></html>"""),
+    "/p/de": ([], "<!doctype html><html lang='de'><body><h1>Datenschutzerkl\u00e4rung</h1><p>"
+                  + "Wir verarbeiten Ihre personenbezogenen Daten nur mit Ihrer Einwilligung. " * 30
+                  + "</p></body></html>"),
+    "/p/empty-home": ([], "<!doctype html><html><body><div id='app'></div></body></html>"),
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     cookie_seen_on_page = None
 
@@ -122,6 +172,9 @@ class Handler(BaseHTTPRequestHandler):
             ], gzip.compress(PAGE.encode()))
         elif self.path == "/b/start":
             self._send(302, [("Location", "/b/page"), ("Set-Cookie", "hop=1; Path=/")])
+        elif self.path in POLICY_ROUTES:
+            headers, body = POLICY_ROUTES[self.path]
+            self._send(200, [("Content-Type", "text/html; charset=utf-8"), *headers], body.encode())
         elif self.path in CONSENT_ROUTES:
             self._send(200, [("Content-Type", "text/html; charset=utf-8")],
                        CONSENT_ROUTES[self.path].encode())
@@ -409,6 +462,144 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
             si.main(["--dpdp", "-", "--json", self.base + "/c/banner"])
 
 
+class PolicyBrowserTest(ServerMixin, unittest.TestCase):
+    """Finds, opens and reads privacy policies in a real Chromium."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.start_server()
+        try:
+            cls.home = si.inspect_page_browser(cls.base + "/p/home", settle=3)
+        except si.BrowserError as err:
+            super().tearDownClass()
+            raise unittest.SkipTest(f"browser mode unavailable: {err}")
+
+    def scan(self, path):
+        return si.inspect_page_browser(self.base + path, settle=3)
+
+    def test_follows_summary_page_to_full_policy(self):
+        p = self.home.policy
+        self.assertEqual((p.found, p.read), (True, True))
+        self.assertEqual(p.link_text, "Privacy Policy")  # not the finance one, not settings
+        self.assertEqual((p.url, p.followed), (self.base + "/p/full", True))
+        self.assertEqual(p.settings_control, "Privacy settings")  # "Manage cookies" is in the banner
+        self.assertTrue(all(p.topics[k] for k in policy.NOTICE_TOPICS), p.topics)
+        self.assertIn("withdraw your consent", p.topics["withdraw"])  # read from a closed <details>
+        self.assertEqual((p.languages, p.child_ages, p.emails),
+                         (["English", "Hindi"], [18], ["grievance@shop.example"]))
+
+    def test_policy_cookies_are_not_counted_for_the_page(self):
+        self.assertNotIn("policy_seen", [c.name for c in self.home.cookies])
+
+    def test_complete_policy_in_the_dpdp_report(self):
+        results = [f.result for f in dpdp.check(self.home)]
+        self.assertEqual(results, [dpdp.PASS, dpdp.PASS, dpdp.PASS, dpdp.PASS, dpdp.PASS,
+                                   dpdp.MANUAL, dpdp.PASS, dpdp.MANUAL])
+
+    def test_gdpr_policy(self):
+        report = self.scan("/p/gdpr-home")
+        p = report.policy
+        self.assertEqual([k for k in policy.NOTICE_TOPICS if not p.topics[k]],
+                         ["withdraw", "grievance", "board"])
+        self.assertEqual(p.regulators, ["the UK Information Commissioner's Office",
+                                        "the European Data Protection Board"])
+        self.assertEqual((p.child_ages, p.emails, p.settings_control, p.followed),
+                         ([13], ["privacy@shop.example"], None, False))
+        findings = dpdp.check(report)
+        self.assertEqual([f.result for f in findings][3:],
+                         [dpdp.FAIL, dpdp.MANUAL, dpdp.FAIL, dpdp.FAIL, dpdp.MANUAL])
+        self.assertEqual(findings[3].outcome, "policy lacks: withdrawal, grievance route, Data Protection Board")
+        self.assertEqual(findings[6].outcome, "policy lacks: grievance route")
+        text = dpdp.render(report, findings, si.datetime(2026, 12, 19, tzinfo=si.timezone.utc))
+        self.assertIn("Its privacy policy does not say how to withdraw consent, how to raise a grievance "
+                      "with the site or how to complain to the Data Protection Board. Once a visitor "
+                      "accepts, there is no lasting link to change that choice", text)
+        self.assertIn("Once a visitor accepts, there is no lasting link to change that choice", text)
+        self.assertIn("It explains opting out, for example", text)
+        self.assertIn("but not India's Data Protection Board", text)
+        self.assertIn("policy uses age 13, DPDP uses 18", text)
+
+    def test_bot_check_is_not_read_as_a_policy(self):
+        p = self.scan("/p/bot-home").policy
+        self.assertEqual((p.found, p.read, p.link_url), (True, False, self.base + "/p/bot"))
+        self.assertIn("bot check", p.problem)
+
+    def test_policy_in_another_language(self):
+        report = self.scan("/p/de-home")
+        p = report.policy
+        self.assertEqual((p.read, p.english, p.lang, p.settings_control),
+                         (True, False, "de", "Datenschutz-Einstellungen"))
+        self.assertEqual([f.result for f in dpdp.check(report)][3:7],
+                         [dpdp.MANUAL, dpdp.FAIL, dpdp.MANUAL, dpdp.MANUAL])
+
+    def test_empty_page(self):
+        report = self.scan("/p/empty-home")
+        self.assertEqual(report.page_words, 0)
+        self.assertFalse(report.policy.found)
+        self.assertIn("almost no content", report.policy.problem)
+        self.assertEqual([f.result for f in dpdp.check(report)], [dpdp.MANUAL] * 8)
+        text = dpdp.render(report, dpdp.check(report), si.datetime(2026, 12, 19, tzinfo=si.timezone.utc))
+        self.assertIn("The page showed the automated browser only 0 words of text", text)
+        self.assertNotIn("passed every automated check", text)
+
+    def test_cli_text_and_switch(self):
+        with mock.patch.object(si, "inspect_page_browser", return_value=self.home), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            si.main(["--browser", self.base + "/p/home"])
+        text = out.getvalue()
+        self.assertIn(f'Policy link: "Privacy Policy" -> {self.base}/p/privacy', text)
+        self.assertIn("Languages: English, Hindi", text)
+        self.assertIn('Settings link outside the banner: "Privacy settings"', text)
+        with mock.patch.object(si, "inspect_page_browser", return_value=self.home) as browser, \
+                contextlib.redirect_stdout(io.StringIO()):
+            si.main(["--browser", "--no-policy", self.base + "/p/home"])
+        self.assertIs(browser.call_args.args[3], False)
+
+
+class PolicyTextTest(unittest.TestCase):
+    def topics(self, text):
+        return policy.analyze(text)["topics"]
+
+    def test_european_board_is_not_indias(self):
+        self.assertIsNone(self.topics("You may complain to the European Data Protection Board.")["board"])
+        self.assertIsNotNone(self.topics("You may complain to the Data Protection Board of India.")["board"])
+
+    def test_grievance_needs_the_site_not_a_regulator(self):
+        self.assertIsNone(self.topics("You can lodge a complaint with the ICO.")["grievance"])
+        self.assertIsNone(self.topics("We use your data to handle complaints.")["grievance"])
+        self.assertIsNotNone(self.topics("If you wish to raise a concern, please contact the DPO.")["grievance"])
+
+    def test_child_ages(self):
+        self.assertEqual(policy.analyze("We do not knowingly collect data from children under 13. "
+                                        "Users in the EU must be 16 years old.")["child_ages"], [13])
+        self.assertEqual(policy.analyze("Minors under the age of 18 need a parent's consent.")["child_ages"], [18])
+
+    def test_languages(self):
+        self.assertEqual(policy.languages("en-IN", ["hi"], ["தமிழ்", "Deutsch"]), ["English", "Hindi", "Tamil"])
+        self.assertEqual(policy.languages("de", [], []), [])
+
+    def test_english_detection(self):
+        self.assertTrue(policy.is_english("", "We collect your data and use it for the purposes of the site."))
+        self.assertFalse(policy.is_english("", "Wir verarbeiten Ihre Daten nur mit Ihrer Einwilligung."))
+        self.assertFalse(policy.is_english("fr", "The text"))
+
+    def test_link_choice(self):
+        links = [{"href": "https://a.example/finance/loans/privacy-policy", "text": "A Finance Privacy Policy",
+                  "footer": True},
+                 {"href": "https://a.example/privacy-policy", "text": "Privacy Policy", "footer": True},
+                 {"href": "https://a.example/choices", "text": "Your Privacy Choices", "footer": True}]
+        self.assertEqual(policy.find_link(links, None, "https://a.example/")["href"],
+                         "https://a.example/privacy-policy")
+        self.assertEqual(policy.find_link(links, "https://a.example/legal", "https://a.example/")["href"],
+                         "https://a.example/legal")
+        self.assertIsNone(policy.find_link(links[2:], None, "https://a.example/"))
+
+    def test_settings_control_outside_banner_only(self):
+        self.assertIsNone(policy.find_settings_control([{"text": "Manage cookies", "inBanner": True}]))
+        self.assertEqual(policy.find_settings_control([{"text": "Cookie settings", "inBanner": False}]),
+                         "Cookie settings")
+
+
 def make_cookie(name, domain="www.example.com", third_party=False):
     return si._classified(si.Cookie(
         name=name, value="1", domain=domain, host_only=True, path="/", expires=None,
@@ -448,7 +639,7 @@ class DpdpTest(unittest.TestCase):
         self.assertIn("- 2 belong to third parties; 3 were set by scripts on the page.", text)
         self.assertIn("decided that GDPR does not apply to this visitor", text)
         self.assertIn("- Configure the consent tool to ask visitors in India too", text)
-        self.assertIn("**Automated checks: 3 failed, 0 passed. 5 need a person to check.**", text)
+        self.assertIn("**Results: 3 failed, 0 passed. 5 need a person to check.**", text)
         self.assertIn("## Appendix A: tracking cookies set before consent", text)
         self.assertIn("| `IDE` |", text)
         self.assertIn("## Appendix B: cookies not in the cookie lists", text)
@@ -477,6 +668,29 @@ class DpdpTest(unittest.TestCase):
     def test_static_scan_cannot_judge_the_banner(self):
         report = make_report([make_cookie("_ga")], None, mode="static")
         self.assertEqual(self.results(report)[:3], [dpdp.FAIL, dpdp.MANUAL, dpdp.MANUAL])
+
+    def test_policy_not_found_or_unreadable(self):
+        report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject"]))
+        report.policy = policy.PolicyCheck(False)
+        findings = dpdp.check(report)
+        self.assertEqual(findings[3].outcome, "no privacy policy link found on the page")
+        self.assertIn("No link to a privacy policy was found on the page", self.markdown(report))
+        report.policy = policy.PolicyCheck(True, "Privacy", "https://www.example.com/privacy.pdf",
+                                           problem="it is a PDF, which this check does not read")
+        findings = dpdp.check(report)
+        self.assertEqual([f.result for f in findings][3:], [dpdp.MANUAL] * 5)
+        self.assertIn("it is a PDF", findings[3].evidence[0])
+
+    def test_policy_text_is_escaped(self):
+        report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject"]))
+        report.policy = policy.PolicyCheck(True, "<b>Privacy</b>", "https://www.example.com/p",
+                                           url="https://www.example.com/p", read=True, words=900,
+                                           english=True,
+                                           topics={"data": "We collect *everything* | <img src=x>"})
+        text = self.markdown(report)
+        self.assertNotIn("<img", text)
+        self.assertIn("We collect \\*everything\\* \\| &lt;img src=x&gt;", text)
+        self.assertIn('"&lt;b&gt;Privacy&lt;/b&gt;"', text)
 
     def test_page_text_is_escaped(self):
         report = make_report([make_cookie("a|b")],

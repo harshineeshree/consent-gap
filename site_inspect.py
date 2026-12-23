@@ -17,7 +17,9 @@ and cookies set through document.cookie are not seen.
 script requested by every frame, marking the ones injected at runtime, and
 the final cookie jar, marking the cookies JavaScript set. Nothing is
 clicked, so it shows what a site loads before any consent choice. It also
-checks whether a cookie consent banner is on screen. It needs:
+checks whether a cookie consent banner is on screen, then opens the privacy
+policy the page links to and checks what it covers (policy.py; turn that
+off with --no-policy). It needs:
 
     python -m pip install playwright
     python -m playwright install chromium
@@ -48,6 +50,8 @@ from http.cookiejar import CookieJar, http2time
 from pathlib import Path
 
 import dpdp
+from policy import (BLANK_PAGE_WORDS, LINK_JS, NOTICE_TOPICS, PRIVACY_EMAIL, TOPICS, WORDS_JS,
+                    PolicyCheck, check_policy)
 from consent import (TRACKING_CATEGORIES, ConsentCheck, classify_cookie, scan_page,
                      site_of, summarize)
 
@@ -129,6 +133,8 @@ class Report:
     cookies: list[Cookie]
     mode: str = "static"       # static | browser
     consent: ConsentCheck | None = None  # browser mode only
+    policy: PolicyCheck | None = None    # browser mode only
+    page_words: int | None = None        # browser mode: words of text the page showed
 
 
 # ---------------------------------------------------------------- fetching
@@ -359,11 +365,13 @@ class BrowserError(RuntimeError):
     pass
 
 
-def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) -> Report:
+def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0,
+                         policy: bool = True) -> Report:
     """Load the page in headless Chromium and report what it actually loaded.
 
     timeout bounds the wait for the page's HTML; settle bounds the extra wait
-    for the load event and then for the network to go quiet."""
+    for the load event and then for the network to go quiet. With policy, the
+    privacy policy linked from the page is then opened and checked."""
     try:
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
@@ -412,6 +420,21 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                     page.wait_for_timeout(1500)  # some consent managers show the banner late
                     banner_scan, tcf = scan_page(page, PlaywrightError)
                 frame_urls = [f.url for f in page.frames]
+                try:
+                    page_words = page.evaluate(WORDS_JS)
+                except PlaywrightError:
+                    page_words = None
+                page_links, frame_links = {}, []
+                if policy:
+                    for frame in page.frames:
+                        try:
+                            found = frame.evaluate(LINK_JS)
+                        except PlaywrightError:  # detached or cross-process frame gone
+                            continue
+                        if frame == page.main_frame:
+                            page_links = found
+                        else:
+                            frame_links += found["links"]
 
                 page_url = page.url
                 try:
@@ -445,6 +468,10 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
                 jar = context.cookies()
                 status, content_type = main.status, main.headers.get("content-type", "")
                 main_url = main.url
+                # Opened only now: the policy page sets cookies of its own, and those
+                # must not count as set by the scanned page.
+                policy_check = (check_policy(context, page_links, frame_links, page_url, timeout,
+                                             PlaywrightError) if policy else None)
             finally:
                 browser.close()
     except PlaywrightError as err:
@@ -461,7 +488,7 @@ def inspect_page_browser(url: str, timeout: float = 20.0, settle: float = 10.0) 
     consent = summarize(banner_scan, tcf, [u for u, _ in loaded] + frame_urls)
     consent.tracking_without_consent = sum(c.tracking_without_consent for c in cookies)
     return Report(url, page_url, status, content_type, False, hops, scripts, cookies,
-                  "browser", consent)
+                  "browser", consent, policy_check, page_words)
 
 
 def merge_scripts(static: list[Script], rendered: list[Script],
@@ -612,6 +639,9 @@ def print_report(r: Report) -> None:
     print(f"  ({'; '.join(notes)})")
     if browser and r.final_url != r.hops[-1].url:
         print(f"  then JavaScript moved the page to {r.final_url}")
+    if browser and r.page_words is not None and r.page_words < BLANK_PAGE_WORDS:
+        print(f"  WARNING: the page showed only {r.page_words} words of text; the site may have "
+              "blocked the automated browser, so treat this report with care")
 
     print()
     if not r.scripts:
@@ -705,6 +735,43 @@ def print_report(r: Report) -> None:
         print("  Many sites show a banner only to visitors from some countries; "
               "this check ran from yours.")
 
+    p = r.policy
+    if browser and p is not None:
+        print()
+        print("Privacy notice")
+        if not p.found:
+            print("  Policy link: none found on the page" + (f" ({p.problem})" if p.problem else ""))
+        else:
+            print(f'  Policy link: "{_clip(p.link_text or "", 60)}" -> {_clip(p.link_url or "", 100)}')
+            if not p.read:
+                print(f"  Could not read it: {p.problem}")
+            else:
+                print(f"  Read: {_clip(p.url or '', 100)} ({p.words:,} words)")
+            if p.read and not p.english:
+                print(f"  Language: {p.lang or 'not English'}; the text checks read English only")
+                print(f"  Languages offered: {', '.join(p.languages) or 'no English or scheduled language'}")
+            elif p.read:
+                found = [TOPICS[k] for k in NOTICE_TOPICS if p.topics.get(k)]
+                missing = [TOPICS[k] for k in NOTICE_TOPICS if not p.topics.get(k)]
+                if found:
+                    print(f"  Mentions: {'; '.join(found)}")
+                if missing:
+                    print(f"  Missing:  {'; '.join(missing)}")
+                if not p.topics.get("board") and p.regulators:
+                    print(f"  Complaints go to: {', '.join(p.regulators)}")
+                contact = ([f'"{_clip(p.topics["contact"], 70)}"'] if p.topics.get("contact") else []) \
+                    + [e for e in p.emails if PRIVACY_EMAIL.match(e)][:1]
+                print(f"  Privacy contact: {', '.join(contact) or 'none found'}"
+                      + (f"; email {', '.join(p.emails)}" if p.emails and not contact else ""))
+                print(f"  Languages: {', '.join(p.languages) or p.lang or 'not declared'}")
+                if p.topics.get("children"):
+                    print("  Children: mentioned" + (f"; age limit {', '.join(map(str, p.child_ages))}"
+                                                     if p.child_ages else ""))
+                else:
+                    print("  Children: not mentioned")
+        print('  Settings link outside the banner: '
+              + (f'"{p.settings_control}"' if p.settings_control else "none found"))
+
     print()
     print(BROWSER_NOTE if browser else STATIC_NOTE)
 
@@ -723,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait", type=float, default=10.0,
                         help="browser mode: most seconds to wait, after the HTML arrives, for "
                              "the page to finish loading and go quiet (default 10)")
+    parser.add_argument("--no-policy", action="store_true",
+                        help="browser mode: do not open the privacy policy the page links to")
     parser.add_argument("--dpdp", metavar="FILE",
                         help="write a DPDP Act consent report in Markdown to FILE ('-' for the "
                              "screen); turns on --browser")
@@ -740,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.browser:
-            report = inspect_page_browser(url, args.timeout, args.wait)
+            report = inspect_page_browser(url, args.timeout, args.wait, not args.no_policy)
         else:
             report = inspect_page(url, args.timeout)
     except BrowserError as err:
@@ -768,7 +837,10 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.dpdp).write_text(markdown + "\n", encoding="utf-8")
             counts = Counter(f.result for f in findings)
             print(f"DPDP report written to {args.dpdp}: {counts[dpdp.FAIL]} failed, "
-                  f"{counts[dpdp.PASS]} passed, {counts[dpdp.MANUAL]} to check by hand.")
+                  f"{counts[dpdp.PASS]} passed, "
+                  + (f"{counts[dpdp.NOT_APPLICABLE]} not applicable, "
+                     if counts[dpdp.NOT_APPLICABLE] else "")
+                  + f"{counts[dpdp.MANUAL]} to check by hand.")
         return 0
     if args.json:
         note = BROWSER_NOTE if report.mode == "browser" else STATIC_NOTE
