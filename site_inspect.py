@@ -5,6 +5,7 @@
     python site_inspect.py example.com --json
     python site_inspect.py example.com --browser
     python site_inspect.py example.com --dpdp report.md
+    python site_inspect.py example.com --report report.html
 
 The default is a static fetch with the standard library only. It follows
 redirects, records each Set-Cookie header along the way (redirect hops and
@@ -50,6 +51,7 @@ from http.cookiejar import CookieJar, http2time
 from pathlib import Path
 
 import dpdp
+import html_report
 from policy import (BLANK_PAGE_WORDS, LINK_JS, NOTICE_TOPICS, PRIVACY_EMAIL, TOPICS, WORDS_JS,
                     PolicyCheck, check_policy)
 from consent import (TRACKING_CATEGORIES, ConsentCheck, classify_cookie, scan_page,
@@ -795,10 +797,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dpdp", metavar="FILE",
                         help="write a DPDP Act consent report in Markdown to FILE ('-' for the "
                              "screen); turns on --browser")
+    parser.add_argument("--report", metavar="FILE",
+                        help="write the DPDP checks as a readable HTML page to FILE, for "
+                             "non-technical readers; turns on --browser")
     args = parser.parse_args(argv)
     if args.dpdp and args.json:
         parser.error("--dpdp and --json cannot be combined")
-    if args.dpdp:
+    if args.report and args.json:
+        parser.error("--report and --json cannot be combined")
+    if args.dpdp or args.report:
         args.browser = True  # the banner checks need a browser
 
     url = args.url.strip()
@@ -824,6 +831,14 @@ def main(argv: list[str] | None = None) -> int:
                   "browser (or run: curl -I " + url + "), then retry.", file=sys.stderr)
         return 1
 
+    if args.report:
+        findings = dpdp.check(report)
+        page = html_report.render(report, findings, datetime.now(timezone.utc))
+        Path(args.report).write_text(page, encoding="utf-8")
+        print(f"HTML report written to {args.report}: {dpdp.count_line(findings)}",
+              file=sys.stderr if args.dpdp == "-" else sys.stdout)  # keep piped Markdown clean
+        if not args.dpdp:
+            return 0
     if args.dpdp:
         findings = dpdp.check(report)
         markdown = dpdp.render(report, findings, datetime.now(timezone.utc))
@@ -835,12 +850,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(markdown + "\n")
         else:
             Path(args.dpdp).write_text(markdown + "\n", encoding="utf-8")
-            counts = Counter(f.result for f in findings)
-            print(f"DPDP report written to {args.dpdp}: {counts[dpdp.FAIL]} failed, "
-                  f"{counts[dpdp.PASS]} passed, "
-                  + (f"{counts[dpdp.NOT_APPLICABLE]} not applicable, "
-                     if counts[dpdp.NOT_APPLICABLE] else "")
-                  + f"{counts[dpdp.MANUAL]} to check by hand.")
+            print(f"DPDP report written to {args.dpdp}: {dpdp.count_line(findings)}")
         return 0
     if args.json:
         note = BROWSER_NOTE if report.mode == "browser" else STATIC_NOTE

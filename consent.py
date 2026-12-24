@@ -25,7 +25,7 @@ _SECOND_LEVEL = {"co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go"
 
 
 def site_of(host: str) -> str:
-    """Approximate the registrable domain: www.bbc.co.uk -> bbc.co.uk.
+    """Approximate the registrable domain: www.example.co.uk -> example.co.uk.
     A heuristic, not the full public-suffix list."""
     host = host.lower().rstrip(".")
     try:

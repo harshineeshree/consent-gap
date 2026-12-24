@@ -1,0 +1,11 @@
+# The public demo as one free web service, built from the Dockerfile. Create it with
+# https://render.com/deploy?repo=https://github.com/harshineeshree/consent-gap
+services:
+  - type: web
+    name: consent-gap-demo
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    autoDeployTrigger: commit

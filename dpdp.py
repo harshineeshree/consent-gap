@@ -17,7 +17,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from policy import BLANK_PAGE_WORDS, NOTICE_TOPICS, PRIVACY_EMAIL, TOPICS
+from policy import BLANK_PAGE_WORDS, NOTICE_TOPICS, PRIVACY_EMAIL
+
+# The notice points, worded for the site owner reading the report.
+TOPICS = {"data": "what personal data you collect", "purposes": "why you use it",
+          "withdraw": "how to withdraw consent", "grievance": "how to raise a grievance with you",
+          "board": "how to complain to the Data Protection Board"}
 
 PASS, FAIL, NOT_APPLICABLE, MANUAL = "PASS", "FAIL", "NOT APPLICABLE", "CHECK BY HAND"
 IN_FORCE = "13 May 2027"
@@ -73,7 +78,7 @@ def _who_set(cookies) -> str:
     third = sum(c.third_party for c in cookies)
     by_script = sum(c.source == "javascript" for c in cookies)
     parts = [f"{third} belong to third parties" if third else "All are first-party",
-             f"{by_script} were set by scripts on the page" if by_script else None,
+             f"{by_script} were set by scripts on your page" if by_script else None,
              f"{len(cookies) - by_script} by server responses" if by_script < len(cookies) else None]
     return "; ".join(p for p in parts if p) + "."
 
@@ -86,8 +91,8 @@ def _blank(r) -> bool:
 
 
 def _blank_evidence(r) -> str:
-    return (f"The page showed the browser only {r.page_words} words of text, which usually "
-            "means the site blocked the automated browser. Seeing no tracking or banner on such "
+    return (f"Your page showed the scanner only {r.page_words} words of text, which usually "
+            "means your site blocked the automated browser. Seeing no tracking or banner on such "
             "a page proves nothing; run the scan again or check by hand.")
 
 
@@ -126,7 +131,7 @@ def _tracking(r) -> Finding:
         return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law,
                        ["A static fetch cannot see cookies set by scripts. Run with --browser."])
     if _blank(r):
-        return Finding(title, ref, MANUAL, "page showed almost no content; possibly blocked", law,
+        return Finding(title, ref, MANUAL, "your page showed almost no content; possibly blocked", law,
                        [_blank_evidence(r)])
 
     evidence = [f"None of the {_n(len(r.cookies), 'cookie')} set during the visit is a known "
@@ -157,9 +162,9 @@ def _notice(r, tracking: Finding) -> Finding:
         return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law)
 
     if check.banner:
-        where = "the page itself" if check.frame is None else f"an iframe from {_md(_host(check.frame))}"
-        evidence = [f"A consent banner was on screen in {where} before anything was clicked"
-                    + (", shown over the page." if check.overlay else ".")]
+        where = "on your page" if check.frame is None else f"in an iframe from {_md(_host(check.frame))}"
+        evidence = [f"A consent banner was on screen {where} before anything was clicked"
+                    + (", shown over your page." if check.overlay else ".")]
         if check.text:
             evidence.append(f"It begins: \"{_md(check.text[:300])}\"")
         if tracking.result == FAIL:
@@ -169,12 +174,12 @@ def _notice(r, tracking: Finding) -> Finding:
         return Finding(title, ref, PASS, "consent banner shown on page load", law, evidence)
 
     if _blank(r):
-        return Finding(title, ref, MANUAL, "page showed almost no content; possibly blocked", law,
+        return Finding(title, ref, MANUAL, "your page showed almost no content; possibly blocked", law,
                        [_blank_evidence(r)])
-    evidence = ["No consent banner or other notice was visible after the page had loaded and "
+    evidence = ["No consent banner or other notice was visible after your page had loaded and "
                 "the network had gone quiet."]
     if check.cmp:
-        evidence.append(f"The page loads a consent manager ({_md(check.cmp)}), but it showed "
+        evidence.append(f"Your page loads a consent manager ({_md(check.cmp)}), but it showed "
                         "nothing.")
     if check.tcf and check.tcf.get("gdprApplies") is False:
         evidence.append("Asked through the IAB TCF interface, the consent manager said GDPR does "
@@ -199,7 +204,7 @@ def _refuse(r, tracking: Finding) -> Finding:
         return Finding(title, ref, MANUAL, "not tested: the scan did not run a browser", law)
 
     if not check.banner and _blank(r):
-        return Finding(title, ref, MANUAL, "page showed almost no content; possibly blocked", law,
+        return Finding(title, ref, MANUAL, "your page showed almost no content; possibly blocked", law,
                        [_blank_evidence(r)])
     if not check.banner:
         if tracking.result == FAIL:
@@ -215,13 +220,13 @@ def _refuse(r, tracking: Finding) -> Finding:
     buttons = [f"{kind} {_quote_list(labels)}" for kind, labels in
                (("accept", check.accept), ("reject", check.reject), ("settings", check.settings))
                if labels]
-    found = f"Buttons found on the banner: {'; '.join(buttons)}." if buttons else None
+    found = f"Buttons found on your banner: {'; '.join(buttons)}." if buttons else None
     if check.reject:
-        return Finding(title, ref, PASS, "the banner has a reject option", law,
+        return Finding(title, ref, PASS, "your banner has a reject option", law,
                        [found, "Whether it is as prominent as the accept button (size, colour, "
                                "position) needs a person to judge."])
     if check.accept:
-        return Finding(title, ref, FAIL, "accept button but no way to refuse on the banner", law,
+        return Finding(title, ref, FAIL, "accept button but no way to refuse on your banner", law,
                        [found, "No button to refuse was found next to the accept button. "
                                "Refusing takes extra steps through settings, if it is possible "
                                "at all."])
@@ -247,16 +252,16 @@ _LANGUAGE_NAMES = {"de": "German", "fr": "French", "es": "Spanish", "it": "Itali
 def _policy_unread(p) -> tuple[str, list[str]] | None:
     """The outcome and evidence when the policy check has nothing to go on."""
     if not p.found and p.problem:
-        return ("the page showed no content to search for a policy link",
-                [f"No privacy policy link could be looked for: {_md(p.problem)}. The site may "
+        return ("your page showed no content to search for a policy link",
+                [f"No privacy policy link could be looked for: {_md(p.problem)}. Your site may "
                  "block automated browsers. Check by hand."])
     if not p.found:
-        return ("no privacy policy link found on the page",
-                ["No link to a privacy policy was found on the page or in its iframes. Look "
-                 "for one; if there is none, the site gives no notice at all."])
+        return ("no privacy policy link found on your page",
+                ["No link to a privacy policy was found on your page or in its iframes. If "
+                 "there is none, your page gives visitors no notice at all."])
     if not p.read:
-        return ("privacy policy could not be read automatically",
-                [f"The privacy policy link \"{_md(p.link_text or '')}\" points to "
+        return ("your privacy policy could not be read automatically",
+                [f"Your privacy policy link \"{_md(p.link_text or '')}\" points to "
                  f"{_code(p.link_url or '')}, but {_md(p.problem or 'it could not be read')}. "
                  "Read it by hand."])
     return None
@@ -266,15 +271,15 @@ def _not_english(p) -> tuple[str, list[str]] | None:
     if p.english:
         return None
     language = _language_name(p.lang) if p.lang else "a language other than English"
-    return (f"policy is in {language}; read it by hand",
-            [_source(p), f"The policy is in {language}. The text checks read English only, so a "
+    return (f"your policy is in {language}; read it by hand",
+            [_source(p), f"Your policy is in {language}. The text checks read English only, so a "
              "person needs to read it for these points."])
 
 
 def _source(p) -> str:
     via = " (the link led to a summary page, which linked to this)" if p.followed else ""
     return (f"Policy read: {_code(p.url or '')}{via}, {p.words:,} words, found through the link "
-            f"\"{_md(p.link_text or '')}\" on the page.")
+            f"\"{_md(p.link_text or '')}\" on your page.")
 
 
 def _quote(text: str | None) -> str:
@@ -295,11 +300,11 @@ def _contents(r) -> Finding:
     p, check_ = r.policy, r.consent
     if p is None or (unread := _policy_unread(p) or _not_english(p)):
         outcome, evidence = unread if p is not None else (
-            "read the banner and its linked notice",
-            ["Open the banner and its linked privacy notice, and check each of those points "
+            "read your banner and its linked notice",
+            ["Open your banner and its linked privacy notice, and check each of those points "
              "is covered in plain language."])
         if check_ is not None and check_.text:
-            evidence.append(f"Start of the banner text, for reference: {_quote(check_.text[:300])}")
+            evidence.append(f"Start of your banner text, for reference: {_quote(check_.text[:300])}")
         return Finding(title, ref, MANUAL, outcome, law, evidence)
 
     evidence = [_source(p)]
@@ -308,20 +313,20 @@ def _contents(r) -> Finding:
         evidence.append(f"{TOPICS[key][0].upper() + TOPICS[key][1:]}: "
                         + (f"covered, for example {_quote(quote)}" if quote else "**not found**"))
     if not p.topics.get("withdraw") and p.topics.get("opt_out"):
-        evidence.append(f"It explains opting out, for example {_quote(p.topics['opt_out'])}, but "
+        evidence.append(f"Your policy explains opting out, for example {_quote(p.topics['opt_out'])}, but "
                         "never how to withdraw consent, which is what s.6(4) and s.5(1) ask for.")
     if not p.topics.get("board") and p.regulators:
-        evidence.append(f"For complaints it names {_and([_md(x) for x in p.regulators])}, but "
+        evidence.append(f"For complaints your policy names {_and([_md(x) for x in p.regulators])}, but "
                         "not India's Data Protection Board.")
     missing = [k for k in NOTICE_TOPICS if not p.topics.get(k)]
     if missing:
         evidence.append("A point counts as not found only when no wording of it appears anywhere "
-                        "in the policy, collapsed sections included.")
-        return Finding(title, ref, FAIL, "policy lacks: " + ", ".join(_SHORT[k] for k in missing),
+                        "in your policy, collapsed sections included.")
+        return Finding(title, ref, FAIL, "your policy lacks: " + ", ".join(_SHORT[k] for k in missing),
                        law, evidence)
     evidence.append("Each point is mentioned. Whether the notice is clear, plain and itemised, "
                     "and reachable from the consent request, needs a person to judge.")
-    return Finding(title, ref, PASS, "the policy covers all five points", law, evidence)
+    return Finding(title, ref, PASS, "your policy covers all five points", law, evidence)
 
 
 def _language(r) -> Finding:
@@ -331,30 +336,30 @@ def _language(r) -> Finding:
     p = r.policy
     if p is None or (unread := _policy_unread(p)):
         outcome, evidence = unread if p is not None else (
-            "check the language options", ["Check the banner and notice for a language choice."])
+            "check the language options", ["Check your banner and notice for a language choice."])
         return Finding(title, ref, MANUAL, outcome, law, evidence)
 
     langs = p.languages
     scheduled = [x for x in langs if x != "English"]
     if scheduled:
-        return Finding(title, ref, PASS, f"policy offered in {_and(langs)}", law,
-                       [f"The policy is offered in {_and(langs)}, from its language markup and "
+        return Finding(title, ref, PASS, f"your policy is offered in {_and(langs)}", law,
+                       [f"Your policy is offered in {_and(langs)}, from its language markup and "
                         "language links.",
-                        "Check that the consent banner offers the same choice (s.6(3))."])
+                        "Check that your consent banner offers the same choice (s.6(3))."])
     if "English" in langs:
-        return Finding(title, ref, MANUAL, "policy in English only; decide if that is enough", law,
-                       ["The policy is in English, and no scheduled Indian language was offered.",
+        return Finding(title, ref, MANUAL, "your policy is in English only; decide if that is enough",
+                       law, ["Your policy is in English, and no scheduled Indian language was offered.",
                         "s.5(3) gives the option of English or any Eighth Schedule language. "
                         "Whether English alone meets it is not settled, so a person should decide."])
     if p.lang:
         name = _language_name(p.lang)
-        return Finding(title, ref, FAIL, f"policy only in {name}", law,
-                       [f"The policy page is in {name} (lang=\"{_md(p.lang)}\") and links to no "
+        return Finding(title, ref, FAIL, f"your policy is only in {name}", law,
+                       [f"Your policy page is in {name} (lang=\"{_md(p.lang)}\") and links to no "
                         "English or scheduled-language version.",
-                        "Visitors in India cannot read the notice in English or any scheduled "
+                        "Your visitors in India cannot read the notice in English or any scheduled "
                         "language."])
-    return Finding(title, ref, MANUAL, "the policy's language could not be detected", law,
-                   ["The policy page does not declare its language and links to no language "
+    return Finding(title, ref, MANUAL, "your policy's language could not be detected", law,
+                   ["Your policy page does not declare its language and links to no language "
                     "versions. Check by hand."])
 
 
@@ -366,25 +371,25 @@ def _withdraw(r) -> Finding:
         return Finding(title, ref, MANUAL, "accept, then try to withdraw", law,
                        ["Accept, then check that a link reopens the choices and that withdrawing "
                         "takes no more steps than accepting did."])
-    evidence = [f"The page has a lasting \"{_md(p.settings_control)}\" control outside the banner, "
+    evidence = [f"Your page has a lasting \"{_md(p.settings_control)}\" control outside the banner, "
                 "so the choices can be reopened." if p.settings_control else
-                "No cookie or privacy settings link was found on the page outside the banner."]
+                "No cookie or privacy settings link was found on your page outside the banner."]
     read = p.read and p.english
     explains = p.topics.get("withdraw") if read else None
     if read:
-        evidence.append(f"The policy explains withdrawal: {_quote(explains)}" if explains else
-                        "The privacy policy does not explain how to withdraw consent.")
+        evidence.append(f"Your policy explains withdrawal: {_quote(explains)}" if explains else
+                        "Your privacy policy does not explain how to withdraw consent.")
     asks = check_ is not None and check_.banner
     if not asks:
         evidence.append("No consent was asked for on page load, so there was nothing to withdraw "
-                        "here. Check withdrawal wherever the site does collect consent, such as at "
+                        "here. Check withdrawal wherever your site does collect consent, such as at "
                         "sign-up.")
         return Finding(title, ref, MANUAL, "no consent asked on page load; check where it is "
                        "collected", law, evidence)
     if not p.settings_control and read and not explains:
-        evidence.append("Once a visitor accepts, nothing on the page or in the policy shows how to "
+        evidence.append("Once a visitor accepts, nothing on your page or in your policy shows how to "
                         "take that back.")
-        return Finding(title, ref, FAIL, "no settings link, and the policy does not explain "
+        return Finding(title, ref, FAIL, "no settings link, and your policy does not explain "
                        "withdrawal", law, evidence)
     evidence.append("Whether withdrawing takes no more effort than accepting needs a person: "
                     "accept, then withdraw.")
@@ -395,14 +400,14 @@ def _withdraw(r) -> Finding:
 
 def _contact(r) -> Finding:
     title, ref = "Contact for privacy questions and complaints", "s.6(3), s.8(9), s.8(10)"
-    law = ("The consent request must give contact details of a Data Protection Officer or "
-           "another authorised person (s.6(3)). The site must publish that contact (s.8(9)) and "
+    law = ("Your consent request must give contact details of a Data Protection Officer or "
+           "another authorised person (s.6(3)). You must also publish that contact (s.8(9)) and "
            "run an effective grievance mechanism (s.8(10)).")
     p = r.policy
     if p is None or (unread := _policy_unread(p) or _not_english(p)):
         outcome, evidence = unread if p is not None else (
             "look for the contact and grievance details",
-            ["Check the banner and privacy notice for a named contact and a way to raise "
+            ["Check your banner and privacy notice for a named contact and a way to raise "
              "complaints."])
         return Finding(title, ref, MANUAL, outcome, law, evidence)
 
@@ -422,13 +427,13 @@ def _contact(r) -> Finding:
                                             "a contact form or \"contact us\" link" if reach else
                                             "**none found**"))
     evidence.append(f"Grievances: {_quote(grievance)}" if grievance else
-                    "Grievances: **not found**; the policy gives no way to complain to the site "
-                    "itself.")
+                    "Grievances: **not found**; your policy gives visitors no way to complain to "
+                    "you directly.")
     missing = [what for what, ok in (("privacy contact", named or privacy_emails),
                                      ("way to reach it", reach), ("grievance route", grievance))
                if not ok]
     if missing:
-        return Finding(title, ref, FAIL, "policy lacks: " + ", ".join(missing), law, evidence)
+        return Finding(title, ref, FAIL, "your policy lacks: " + ", ".join(missing), law, evidence)
     evidence.append("s.6(3) also wants the contact in the consent request itself, and whether the "
                     "grievance mechanism is effective needs a person to judge.")
     return Finding(title, ref, PASS, "privacy contact and grievance route published", law, evidence)
@@ -439,10 +444,10 @@ def _children(r, tracking: Finding) -> Finding:
     law = ("Children's data needs verifiable parental consent (s.9(1)); tracking, behavioural "
            "monitoring and targeted advertising directed at children are banned (s.9(3)). A "
            "child is anyone under 18 (s.2(f)).")
-    evidence = ["Decide whether children use the site. If they do, tracking, behavioural "
+    evidence = ["Decide whether children use your site. If they do, tracking, behavioural "
                 "monitoring and targeted advertising aimed at them are banned outright, and "
                 "processing their data needs verifiable parental consent."]
-    outcome = "decide whether children use the site"
+    outcome = "decide whether children use your site"
     if tracking.result == FAIL:
         evidence.append(f"This scan found {sum(c.tracking_without_consent for c in r.cookies)} "
                         "tracking cookies; on a site children use, those would fall under the "
@@ -451,15 +456,15 @@ def _children(r, tracking: Finding) -> Finding:
     p = r.policy
     if p is not None and p.read and p.english:
         quote = p.topics.get("children")
-        evidence.append(f"What the policy says about children: {_quote(quote)}" if quote else
-                        "The privacy policy does not mention children.")
+        evidence.append(f"What your policy says about children: {_quote(quote)}" if quote else
+                        "Your privacy policy does not mention children.")
         if p.child_ages and min(p.child_ages) < 18:
             ages = _and([str(a) for a in p.child_ages])
-            evidence.append(f"The policy's age limit is {ages}. Under DPDP a child is anyone "
+            evidence.append(f"Your policy's age limit is {ages}. Under DPDP a child is anyone "
                             "under 18, so for India that limit is too low.")
-            outcome += f"; policy uses age {ages}, DPDP uses 18"
+            outcome += f"; your policy uses age {ages}, DPDP uses 18"
         if quote and not p.topics.get("parental"):
-            evidence.append("The policy does not mention parental consent.")
+            evidence.append("Your policy does not mention parental consent.")
     return Finding(title, ref, MANUAL, outcome, law, evidence)
 
 
@@ -471,6 +476,38 @@ def check(r) -> list[Finding]:
 
 # --------------------------------------------------------------- report
 
+def tally(findings: list[Finding]) -> tuple[int, int, int, int]:
+    """(automated flags, checks that need a person, passed, not applicable)."""
+    counts = Counter(f.result for f in findings)
+    return counts[FAIL], counts[MANUAL], counts[PASS], counts[NOT_APPLICABLE]
+
+
+def flags_text(flags: int) -> str:
+    return "no automated flags" if flags == 0 else _n(flags, "automated flag")
+
+
+def people_text(manual: int) -> str:
+    if manual == 0:
+        return "no checks need a person to look"
+    return f"{_n(manual, 'check')} {'needs' if manual == 1 else 'need'} a person to look"
+
+
+def others_text(passed: int, not_applicable: int) -> str:
+    parts = ([f"{_n(passed, 'check')} passed"] if passed else []) + (
+        [f"{not_applicable} did not apply"] if not_applicable else [])
+    return (" and ".join(parts) + ".") if parts else ""
+
+
+def count_line(findings: list[Finding]) -> str:
+    """The counts in one line, for the terminal."""
+    flags, manual, passed, not_applicable = tally(findings)
+    parts = [flags_text(flags), f"{passed} passed"]
+    if not_applicable:
+        parts.append(f"{not_applicable} not applicable")
+    parts.append(f"{manual} {'needs' if manual == 1 else 'need'} a person to look")
+    return ", ".join(parts) + "."
+
+
 def _policy_summary(r, findings: list[Finding]) -> tuple[str | None, list[str]]:
     p = r.policy
     if p is None:
@@ -478,48 +515,49 @@ def _policy_summary(r, findings: list[Finding]) -> tuple[str | None, list[str]]:
     if not p.found and p.problem:
         return None, []  # the blank page is already explained
     if not p.found:
-        return ("No link to a privacy policy was found on the page, so the notice checks need a "
-                "person."), ["Link the privacy notice from every page and from the consent banner."]
+        return ("No link to a privacy policy was found on your page, so the notice checks need a "
+                "person."), ["Link your privacy notice from every page and from the consent banner."]
     if not p.read:
         why = f" ({_md(p.problem)})" if p.problem else ""
-        return (f"Its privacy policy could not be read automatically{why}, so the notice checks "
+        return (f"Your privacy policy could not be read automatically{why}, so the notice checks "
                 "need a person."), []
     contents, language, withdraw, contact = findings[3:7]
     sentences, fixes = [], []
     if not p.english and language.result != FAIL:
-        return (f"Its privacy policy is not in English, so the notice checks need a person to "
+        return ("Your privacy policy is not in English, so the notice checks need a person to "
                 "read it."), []
 
     def subject():
-        return "It" if sentences else "Its privacy policy"
+        return "It" if sentences else "Your privacy policy"
 
     missing = [k for k in NOTICE_TOPICS if not p.topics.get(k)] if contents.result == FAIL else []
     if missing:
         sentences.append(f"{subject()} does not say {_or([TOPICS[k] for k in missing])}.")
-        fixes.append(f"Add to the privacy notice {_and([TOPICS[k] for k in missing])}.")
+        fixes.append(f"Add to your privacy notice {_and([TOPICS[k] for k in missing])}.")
     if language.result == FAIL:
         sentences.append(f"{subject()} is only in {_language_name(p.lang)}.")
-        fixes.append("Offer the notice in English or a language of the Eighth Schedule.")
+        fixes.append("Offer your notice in English or a language of the Eighth Schedule.")
     if contact.result == FAIL:
         gaps = {"privacy contact": "names no privacy contact",
-                "way to reach it": "gives no way to reach its privacy contact"}
+                "way to reach it": "gives no way to reach your privacy contact"}
         if "grievance" not in missing:
-            gaps["grievance route"] = "gives no way to raise a grievance with the site"
+            gaps["grievance route"] = "gives visitors no way to raise a grievance with you"
         for key, text in gaps.items():
             if key in contact.outcome:
                 sentences.append(f"{subject()} {text}.")
         fixes.append("Publish a contact for privacy questions (a Data Protection Officer or "
                      "another authorised person) and a way to raise grievances.")
     if withdraw.result == FAIL:
-        sentences.append("Once a visitor accepts, there is no lasting link to change that choice, "
-                         "and the policy does not explain how to withdraw consent.")
-        fixes.append("Add a lasting link, such as \"Cookie settings\" in the footer, that reopens "
+        sentences.append("Once visitors accept, your page offers no lasting link to change that "
+                         "choice, and your policy does not explain how to withdraw consent.")
+        fixes.append("Add a lasting link, such as \"Cookie settings\" in your footer, that reopens "
                      "the choices.")
     return (" ".join(sentences) or None), fixes
 
 
-def _summary(r, findings: list[Finding]) -> list[str]:
-    site = _md(_host(r.final_url))
+def summary_parts(r, findings: list[Finding]) -> tuple[list[str], list[str]]:
+    """The plain-English summary as paragraphs, and the fixes, both in inline Markdown.
+    Both speak to the site owner about the one page that was scanned."""
     tracking_f, notice_f, refuse_f = findings[:3]
     tracking = [c for c in r.cookies if c.tracking_without_consent]
     check_ = r.consent
@@ -532,49 +570,49 @@ def _summary(r, findings: list[Finding]) -> list[str]:
                      else f"{len(vendors)} companies, including {names},")
         if len(vendors) == 1:
             companies = names
-        text = (f"{site} starts tracking visitors before asking for their consent. As soon as "
-                f"the page loaded, it set {_n(len(tracking), 'tracking cookie')} from {companies} "
+        text = ("Your page starts tracking visitors before asking for their consent. As soon as "
+                f"it loaded, it set {_n(len(tracking), 'tracking cookie')} from {companies} "
                 "without anything being clicked.")
         fixes.append("Hold back analytics and advertising tags until the visitor agrees.")
         if check_ is not None and not check_.banner:
             text += " No cookie banner or consent request appeared at all."
             if check_.tcf and check_.tcf.get("gdprApplies") is False:
-                tool = _md(check_.cmp) if check_.cmp else "its consent manager"
-                text += (f" The site's consent tool ({tool}) decided that GDPR does not apply to "
-                         "this visitor and stayed hidden. DPDP has no such exception: if "
-                         "visitors in India get the same treatment, they are tracked with no "
-                         "notice and no choice.")
-                fixes.append("Configure the consent tool to ask visitors in India too, not "
-                             "only those covered by GDPR.")
+                tool = f" ({_md(check_.cmp)})" if check_.cmp else ""
+                text += (f" Your consent tool{tool} decided that GDPR does not apply to this "
+                         "visitor and stayed hidden. DPDP has no such exception: if your visitors "
+                         "in India get the same treatment, they are tracked with no notice and no "
+                         "choice.")
+                fixes.append("Set your consent tool to ask visitors in India too, not only those "
+                             "covered by GDPR.")
             else:
-                fixes.append("Show a consent notice before any tracking starts, saying what "
-                             "data is collected and why.")
+                fixes.append("Show a consent notice before any tracking starts, saying what data "
+                             "you collect and why.")
         elif check_ is not None:
-            text += " A consent banner does appear, but the tracking has already started by then."
+            text += " Your consent banner does appear, but the tracking has already started by then."
         paragraphs.append(text)
 
     if check_ is not None and check_.banner and refuse_f.result == FAIL:
         offer = f"{_quote_list(check_.accept)} with no way to refuse, so visitors cannot freely say no."
         if tracking_f.result == FAIL:
-            paragraphs.append(f"The banner offers {offer}")
+            paragraphs.append(f"Your banner offers {offer}")
         else:
-            paragraphs.append(f"{site} set no known tracking cookies on first load and shows a "
+            paragraphs.append("Your page set no known tracking cookies on first load and shows a "
                               f"consent banner, but the banner offers {offer}")
-        fixes.append("Add a reject button on the banner that is as easy to use as accept.")
+        fixes.append("Add a reject button to your banner that is as easy to use as accept.")
 
     automated = findings[:3]
     if _blank(r):
-        paragraphs.append(f"The page showed the automated browser only {r.page_words} words of "
-                          f"text, which usually means {site} blocked it. Most checks below could "
-                          "not be judged; run the scan again or check the site by hand.")
+        paragraphs.append(f"Your page showed the scanner only {r.page_words} words of text, which "
+                          "usually means your site blocked it. Most checks below could not be "
+                          "judged; run the scan again or check your page by hand.")
     elif not any(f.result == FAIL for f in automated):
         if all(f.result in (PASS, NOT_APPLICABLE) for f in automated):
-            paragraphs.append(f"On first load, {site} set no known tracking cookies"
+            paragraphs.append("On first load, your page set no known tracking cookies"
                               + (" and showed a consent banner with a reject option"
                                  if check_ is not None and check_.banner and check_.reject
                                  else "") + ".")
         else:
-            paragraphs.append(f"{site} set no known tracking cookies on first load, but some "
+            paragraphs.append("Your page set no known tracking cookies on first load, but some "
                               "checks could not be settled; see the results below.")
 
     blocks = [" ".join(paragraphs)] if paragraphs else []
@@ -583,46 +621,80 @@ def _summary(r, findings: list[Finding]) -> list[str]:
         blocks.append(text)
     fixes += policy_fixes
     if not any(f.result == FAIL for f in findings) and not _blank(r):
-        blocks[-1:] = [" ".join(blocks[-1:] + ["It passed every automated check."])]
+        blocks[-1:] = [" ".join(blocks[-1:] + ["No automated check flagged anything."])]
+    return blocks, fixes
 
-    counts = Counter(f.result for f in findings)
-    tally = (f"**Results: {counts[FAIL]} failed, {counts[PASS]} passed"
-             + (f", {counts[NOT_APPLICABLE]} not applicable" if counts[NOT_APPLICABLE] else "")
-             + f". {counts[MANUAL]} need a person to check.**")
+
+def _summary(r, findings: list[Finding]) -> list[str]:
+    blocks, fixes = summary_parts(r, findings)
+    flags, manual, passed, not_applicable = tally(findings)
+    others = others_text(passed, not_applicable)
+    tally_line = (f"**Your page has {flags_text(flags)}, and {people_text(manual)}.**"
+                  + (f" {others}" if others else "") + " This covers one page, scanned once.")
     lines = [line for block in blocks for line in (block, "")]
     if fixes:
         lines += ["What to fix:", "", *[f"- {fix}" for fix in fixes], ""]
-    return lines + [tally]
+    return lines + [tally_line]
+
+
+def context_notes() -> list[tuple[str, str]]:
+    """What the scan covers, when the duties apply, what breaching them costs, the disclaimer."""
+    return [
+        ("One page, one run", "This report covers only the page scanned, loaded once. Other pages "
+         "of your site, later runs, and visitors in other countries or logged in can see different "
+         "results, especially where the ads change on every load."),
+        ("When this applies", "The DPDP Act applies to you if you process the personal data of "
+         "people in India, including from abroad when you offer them goods or services (s.3(b)). "
+         f"The notice and consent duties checked here take effect on {IN_FORCE}, 18 months after "
+         "the DPDP Rules were notified in November 2025. Until then, a flag shows what you need to "
+         "change by that date."),
+        ("Penalties", "Breaching the notice or consent provisions can cost up to ₹50 crore "
+         "(Schedule, item 7); the children's provisions up to ₹200 crore (item 3)."),
+        ("Not legal advice", "This is an automated technical check, not legal advice."),
+    ]
+
+
+def method_notes(r) -> list[str]:
+    """How the scan worked and what it cannot see."""
+    return [
+        "Your page was loaded once in a headless browser (Chromium) with an empty profile, so no "
+        "earlier consent was stored. Nothing was clicked. The scan waited for your page to finish loading "
+        "and the network to go quiet.",
+        "A banner counts as shown when a visible element talks about cookies or consent and holds "
+        "an accept or reject button, or when a known consent manager's markup is on screen. The "
+        "page, open shadow roots and on-screen iframes are searched.",
+        "Cookies are classified with the Open Cookie Database plus the lists in consent.py. "
+        "Analytics and advertising cookies count as tracking. Unknown cookies are never counted "
+        "as safe.",
+        *(["Your privacy policy is found from your page's links (rel=\"privacy-policy\" first, then "
+           "link text such as \"Privacy policy\"), opened in the same browser, and searched for "
+           "each point, collapsed sections included. Finding a phrase shows a point is mentioned, "
+           "not that it is explained well; a point counts as missing only when no wording of it "
+           "appears."] if r.policy is not None else []),
+        "One page load cannot show what happens after a choice, on other pages, when logged in, "
+        "or in forms.",
+    ]
 
 
 def render(r, findings: list[Finding], scanned_at: datetime) -> str:
-    site = _md(_host(r.final_url))
-    out = [f"# DPDP consent report: {site}", ""]
+    out = ["# DPDP consent report for one page", ""]
     ended = "" if r.final_url == r.url else f", which ended at {_md(r.final_url)}"
     out += [f"- **Page scanned:** {_md(r.url)}{ended}",
-            f"- **When:** {scanned_at:%Y-%m-%d %H:%M} UTC",
+            f"- **When:** {scanned_at:%Y-%m-%d %H:%M} UTC, in a single run",
             "- **How:** " + ("headless Chromium with a fresh profile; nothing was clicked"
                              if r.mode == "browser" else "static fetch without a browser"),
             "- **From:** the scanner's own location. Many sites decide by country whether to "
-            "show a banner, so run this from India to see what visitors in India get."]
+            "show a banner, so run this from India to see what your visitors in India get."]
     p = r.policy
     if p is not None:
         out.append("- **Privacy policy:** " + (_code(p.url or "") if p.read else
                                                f"{_code(p.link_url or '')} (not readable)" if p.found
-                                               else "no link found on the page"))
+                                               else "no link found on your page"))
     out.append("")
 
     out += ["## Summary", "", *_summary(r, findings), ""]
-    out += [f"> **When this applies.** The DPDP Act covers anyone processing the personal data "
-            "of people in India, including from abroad when offering them goods or services "
-            f"(s.3(b)). The notice and consent duties checked here take effect on {IN_FORCE}, "
-            "18 months after the DPDP Rules were notified in November 2025. Until then a FAIL "
-            "shows what has to change by that date.",
-            ">",
-            "> **Penalties.** Breaching the notice or consent provisions can cost up to ₹50 crore "
-            "(Schedule, item 7); the children's provisions up to ₹200 crore (item 3).",
-            ">",
-            "> **Not legal advice.** This is an automated technical check of one page load.", ""]
+    notes = [f"> **{title}.** {text}" for title, text in context_notes()]
+    out += [line for note in notes for line in (note, ">")][:-1] + [""]
 
     out += ["## Results", "", "| # | Requirement | DPDP reference | Result | Finding |",
             "|---|---|---|---|---|"]
@@ -640,35 +712,19 @@ def render(r, findings: list[Finding], scanned_at: datetime) -> str:
     third = sum(1 for s in scripts if s.third_party)
     injected = sum("injected" in s.flags for s in scripts)
     out += ["## Other observations", "",
-            f"- {len(scripts)} scripts ran or loaded, {third} of them from third parties; "
-            f"{injected} were added by other scripts after the page arrived.",
+            f"- Your page ran or loaded {_n(len(scripts), 'script')}, {third} of them from third "
+            f"parties; {injected} were added by other scripts after your page arrived.",
             f"- {_n(len(r.cookies), 'cookie')} {'was' if len(r.cookies) == 1 else 'were'} set in total, "
             f"{sum(c.third_party for c in r.cookies)} of them by third parties.", ""]
 
-    out += ["## How this was checked", "",
-            "- The page was loaded once in headless Chromium with an empty profile, so no "
-            "earlier consent was stored. Nothing was clicked. The scan waited for the page to "
-            "finish loading and the network to go quiet.",
-            "- A banner counts as shown when a visible element talks about cookies or consent "
-            "and holds an accept or reject button, or when a known consent manager's markup is "
-            "on screen. The page, open shadow roots and on-screen iframes are searched.",
-            "- Cookies are classified with the Open Cookie Database plus the lists in "
-            "consent.py. Analytics and advertising cookies count as tracking. Unknown cookies "
-            "are never counted as safe.",
-            *(["- The privacy policy is found from the page's links (rel=\"privacy-policy\" "
-            "first, then link text such as \"Privacy policy\"), opened in the same browser, and "
-            "searched for each point, collapsed sections included. Finding a phrase shows a point "
-            "is mentioned, not that it is explained well; a point counts as missing only when no "
-            "wording of it appears."] if r.policy is not None else []),
-            "- One page load cannot show what happens after a choice, on other pages, when "
-            "logged in, or in forms.", ""]
+    out += ["## How this was checked", "", *[f"- {note}" for note in method_notes(r)], ""]
 
     tracking = [c for c in r.cookies if c.tracking_without_consent]
     if tracking:
         out += ["## Appendix A: tracking cookies set before consent", "",
                 "| Cookie | Company | Type | Domain | Set by |", "|---|---|---|---|---|"]
         for c in sorted(tracking, key=lambda c: (c.vendor or "", c.name)):
-            set_by = "a script on the page" if c.source == "javascript" else _md(_host(c.set_by))
+            set_by = "a script on your page" if c.source == "javascript" else _md(_host(c.set_by))
             out.append(f"| {_code(c.name)} | {_md(c.vendor or '')} | {c.category} | "
                        f"{_md(c.domain)} | {set_by} |")
         out.append("")
@@ -677,7 +733,7 @@ def render(r, findings: list[Finding], scanned_at: datetime) -> str:
         out += ["## Appendix B: cookies not in the cookie lists", "",
                 "| Cookie | Domain | Third-party | Set by |", "|---|---|---|---|"]
         for c in sorted(unknown, key=lambda c: (not c.third_party, c.domain, c.name)):
-            set_by = "a script on the page" if c.source == "javascript" else _md(_host(c.set_by))
+            set_by = "a script on your page" if c.source == "javascript" else _md(_host(c.set_by))
             out.append(f"| {_code(c.name)} | {_md(c.domain)} | "
                        f"{'yes' if c.third_party else 'no'} | {set_by} |")
         out.append("")

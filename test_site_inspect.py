@@ -1,21 +1,27 @@
 """Tests against a local HTTP server: python -m unittest -v"""
 
+import asyncio
 import contextlib
+import functools
 import gzip
 import io
 import json
 import os
+import re
 import ssl
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import consent
+import demo_web
 import dpdp
+import html_report
 import policy
 import site_inspect as si
 
@@ -408,8 +414,8 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
     def test_tracking_cookies_flagged(self):
         cookies = {c.name: c for c in self.report.cookies}
         ga = cookies["_ga"]
-        self.assertEqual((ga.category, ga.vendor, ga.tracking_without_consent),
-                         ("analytics", "Google Analytics", True))
+        self.assertEqual((ga.category, ga.tracking_without_consent), ("analytics", True))
+        self.assertTrue(ga.vendor)  # the vendor names themselves are checked in ClassifyTest
         self.assertTrue(cookies["_gid"].tracking_without_consent)
         optanon = cookies["OptanonConsent"]
         self.assertEqual((optanon.category, optanon.tracking), ("functional", False))
@@ -423,8 +429,8 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
             self.assertEqual(si.main(["--browser", self.base + "/c/banner"]), 0)
         text = out.getvalue()
         self.assertIn("Cookies: 4 (4 set by JavaScript, 2 tracking)", text)
-        self.assertIn("[TRACKING: analytics (Google Analytics), set without consent]", text)
-        self.assertIn("[functional (OneTrust)]", text)
+        self.assertRegex(text, r"\[TRACKING: analytics \([^)]+\), set without consent\]")
+        self.assertRegex(text, r"\[functional \([^)]+\)\]")
         self.assertIn("Banner: shown, in the page itself as an overlay", text)
         self.assertIn('buttons: accept "Accept all"; reject "Reject all"; settings "Manage preferences"', text)
         self.assertIn("Tracking cookies set without consent: 2 of 4", text)
@@ -449,13 +455,47 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
             browser.assert_called_once()  # --dpdp turns on browser mode by itself
             with open(path, encoding="utf-8") as f:
                 text = f.read()
-        self.assertIn("1 failed, 2 passed, 5 to check by hand", out.getvalue())
-        self.assertIn("# DPDP consent report: 127.0.0.1", text)
+        self.assertIn("1 automated flag, 2 passed, 5 need a person to look.", out.getvalue())
+        self.assertIn("# DPDP consent report for one page", text)
+        self.assertNotIn("127.0.0.1", text.splitlines()[0])  # the heading talks about one page
         self.assertIn("| 1 | No tracking before consent | s.4(1), s.6(1) | **FAIL** |", text)
         self.assertIn("| 2 | Notice shown before tracking starts | s.5(1), Rule 3 | **PASS** |", text)
         self.assertIn("| 3 | Visitors can refuse as easily as accept | s.6(1), s.6(4) | **PASS** |", text)
-        self.assertIn("A consent banner does appear, but the tracking has already started by then.", text)
+        self.assertIn("Your consent banner does appear, but the tracking has already started by then.", text)
+        self.assertIn("**Your page has 1 automated flag, and 5 checks need a person to look.** 2 checks "
+                      "passed. This covers one page, scanned once.", text)
+        self.assertIn("> **One page, one run.** This report covers only the page scanned, loaded once.", text)
         self.assertIn("₹50 crore", text)
+
+    def test_html_report_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "report.html")
+            with mock.patch.object(si, "inspect_page_browser", return_value=self.report) as browser, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(si.main(["--report", path, self.base + "/c/banner"]), 0)
+            browser.assert_called_once()  # --report turns on browser mode by itself
+            with open(path, encoding="utf-8") as f:
+                page = f.read()
+        self.assertEqual(out.getvalue().strip(),
+                         f"HTML report written to {path}: 1 automated flag, 2 passed, 5 need a person to look.")
+        self.assertTrue(page.startswith("<!doctype html>"))
+        self.assertIn(">Your page has 1 automated flag</h1>", page)
+        self.assertIn("5 checks need a person to look. 2 checks passed.", page)
+
+    def test_html_and_markdown_reports_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md, page = os.path.join(tmp, "r.md"), os.path.join(tmp, "r.html")
+            with mock.patch.object(si, "inspect_page_browser", return_value=self.report) as browser, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                si.main(["--report", page, "--dpdp", md, self.base + "/c/banner"])
+            browser.assert_called_once()
+            self.assertTrue(os.path.exists(md) and os.path.exists(page))
+        self.assertIn("HTML report written to", out.getvalue())
+        self.assertIn("DPDP report written to", out.getvalue())
+
+    def test_report_and_json_cannot_combine(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            si.main(["--report", "r.html", "--json", self.base + "/c/banner"])
 
     def test_dpdp_and_json_cannot_combine(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -508,16 +548,17 @@ class PolicyBrowserTest(ServerMixin, unittest.TestCase):
         findings = dpdp.check(report)
         self.assertEqual([f.result for f in findings][3:],
                          [dpdp.FAIL, dpdp.MANUAL, dpdp.FAIL, dpdp.FAIL, dpdp.MANUAL])
-        self.assertEqual(findings[3].outcome, "policy lacks: withdrawal, grievance route, Data Protection Board")
-        self.assertEqual(findings[6].outcome, "policy lacks: grievance route")
+        self.assertEqual(findings[3].outcome,
+                         "your policy lacks: withdrawal, grievance route, Data Protection Board")
+        self.assertEqual(findings[6].outcome, "your policy lacks: grievance route")
         text = dpdp.render(report, findings, si.datetime(2026, 12, 19, tzinfo=si.timezone.utc))
-        self.assertIn("Its privacy policy does not say how to withdraw consent, how to raise a grievance "
-                      "with the site or how to complain to the Data Protection Board. Once a visitor "
-                      "accepts, there is no lasting link to change that choice", text)
-        self.assertIn("Once a visitor accepts, there is no lasting link to change that choice", text)
-        self.assertIn("It explains opting out, for example", text)
+        self.assertIn("Your privacy policy does not say how to withdraw consent, how to raise a grievance "
+                      "with you or how to complain to the Data Protection Board. Once visitors accept, "
+                      "your page offers no lasting link to change that choice", text)
+        self.assertIn("Your policy explains opting out, for example", text)
+        self.assertIn("For complaints your policy names", text)
         self.assertIn("but not India's Data Protection Board", text)
-        self.assertIn("policy uses age 13, DPDP uses 18", text)
+        self.assertIn("your policy uses age 13, DPDP uses 18", text)
 
     def test_bot_check_is_not_read_as_a_policy(self):
         p = self.scan("/p/bot-home").policy
@@ -539,8 +580,8 @@ class PolicyBrowserTest(ServerMixin, unittest.TestCase):
         self.assertIn("almost no content", report.policy.problem)
         self.assertEqual([f.result for f in dpdp.check(report)], [dpdp.MANUAL] * 8)
         text = dpdp.render(report, dpdp.check(report), si.datetime(2026, 12, 19, tzinfo=si.timezone.utc))
-        self.assertIn("The page showed the automated browser only 0 words of text", text)
-        self.assertNotIn("passed every automated check", text)
+        self.assertIn("Your page showed the scanner only 0 words of text", text)
+        self.assertNotIn("No automated check flagged anything", text)
 
     def test_cli_text_and_switch(self):
         with mock.patch.object(si, "inspect_page_browser", return_value=self.home), \
@@ -607,6 +648,20 @@ def make_cookie(name, domain="www.example.com", third_party=False):
         third_party=third_party, set_by=None, status=None, source="javascript"))
 
 
+def tracker(name, vendor, category="analytics", domain="www.example.com", third_party=False):
+    """A tracking cookie from a made-up vendor, so report tests name no real company."""
+    cookie = make_cookie(name, domain, third_party)
+    cookie.category, cookie.vendor = category, vendor
+    cookie.tracking = cookie.tracking_without_consent = True
+    return cookie
+
+
+def gdpr_check():
+    return consent.ConsentCheck(False, "Example CMP", None, None, None,
+                                tcf={"responded": True, "gdprApplies": False,
+                                     "eventStatus": "tcloaded", "cmpId": 6})
+
+
 def make_report(cookies, check=None, mode="browser"):
     return si.Report("https://example.com", "https://www.example.com/", 200, "text/html", False,
                      [si.Hop("https://www.example.com/", 200, [])], [], cookies, mode, check)
@@ -626,35 +681,40 @@ class DpdpTest(unittest.TestCase):
         return dpdp.render(report, dpdp.check(report), datetime(2026, 12, 19, tzinfo=timezone.utc))
 
     def test_tracking_with_no_banner_because_gdpr_does_not_apply(self):
-        check = consent.ConsentCheck(False, "Sourcepoint", None, None, None,
-                                     tcf={"responded": True, "gdprApplies": False,
-                                          "eventStatus": "tcloaded", "cmpId": 6})
-        report = make_report([make_cookie("_ga"), make_cookie("IDE", "doubleclick.net", True),
-                              make_cookie("uuid2", "adnxs.com", True), make_cookie("prefs")], check)
+        report = make_report([tracker("_xa", "Example Analytics"),
+                              tracker("xid", "Example Ads", "marketing", "ads.example", True),
+                              tracker("xuid", "Example Exchange", "marketing", "exchange.example", True),
+                              make_cookie("prefs")], gdpr_check())
         self.assertEqual(self.results(report), [dpdp.FAIL] * 3 + [dpdp.MANUAL] * 5)
         text = self.markdown(report)
-        self.assertIn("www.example.com starts tracking visitors before asking for their consent", text)
-        self.assertIn("3 tracking cookies from 3 companies (Google Analytics, "
-                      "DoubleClick/Google Marketing and Xandr) without", text)
-        self.assertIn("- 2 belong to third parties; 3 were set by scripts on the page.", text)
-        self.assertIn("decided that GDPR does not apply to this visitor", text)
-        self.assertIn("- Configure the consent tool to ask visitors in India too", text)
-        self.assertIn("**Results: 3 failed, 0 passed. 5 need a person to check.**", text)
+        self.assertIn("# DPDP consent report for one page", text)
+        self.assertIn("Your page starts tracking visitors before asking for their consent. As soon as "
+                      "it loaded, it set 3 tracking cookies from 3 companies (Example Analytics, "
+                      "Example Ads and Example Exchange) without anything being clicked.", text)
+        self.assertIn("- 2 belong to third parties; 3 were set by scripts on your page.", text)
+        self.assertIn("Your consent tool (Example CMP) decided that GDPR does not apply to this visitor", text)
+        self.assertIn("- Set your consent tool to ask visitors in India too", text)
+        self.assertIn("**Your page has 3 automated flags, and 5 checks need a person to look.** "
+                      "This covers one page, scanned once.", text)
+        self.assertNotIn("www.example.com starts", text)
         self.assertIn("## Appendix A: tracking cookies set before consent", text)
-        self.assertIn("| `IDE` |", text)
+        self.assertIn("| `xid` |", text)
         self.assertIn("## Appendix B: cookies not in the cookie lists", text)
 
     def test_banner_without_reject(self):
         report = make_report([make_cookie("prefs")], banner(accept=["Consent and continue"]))
         self.assertEqual(self.results(report)[:3], [dpdp.PASS, dpdp.PASS, dpdp.FAIL])
-        self.assertIn('www.example.com set no known tracking cookies on first load and shows a consent '
+        self.assertIn('Your page set no known tracking cookies on first load and shows a consent '
                       'banner, but the banner offers "Consent and continue" with no way to refuse',
                       self.markdown(report))
 
     def test_everything_automated_passes(self):
-        report = make_report([make_cookie("OptanonConsent")], banner(["Accept"], ["Reject all"]))
+        report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject all"]))
         self.assertEqual(self.results(report)[:3], [dpdp.PASS] * 3)
-        self.assertIn("It passed every automated check.", self.markdown(report))
+        text = self.markdown(report)
+        self.assertIn("No automated check flagged anything.", text)
+        self.assertIn("**Your page has no automated flags, and 5 checks need a person to look.** "
+                      "3 checks passed. This covers one page, scanned once.", text)
 
     def test_unidentified_third_party_cookies_need_a_person(self):
         report = make_report([make_cookie("zz", "unknown-ads.example", True)],
@@ -666,15 +726,15 @@ class DpdpTest(unittest.TestCase):
         self.assertEqual(self.results(report)[:3], [dpdp.PASS, dpdp.PASS, dpdp.NOT_APPLICABLE])
 
     def test_static_scan_cannot_judge_the_banner(self):
-        report = make_report([make_cookie("_ga")], None, mode="static")
+        report = make_report([tracker("_xa", "Example Analytics")], None, mode="static")
         self.assertEqual(self.results(report)[:3], [dpdp.FAIL, dpdp.MANUAL, dpdp.MANUAL])
 
     def test_policy_not_found_or_unreadable(self):
         report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject"]))
         report.policy = policy.PolicyCheck(False)
         findings = dpdp.check(report)
-        self.assertEqual(findings[3].outcome, "no privacy policy link found on the page")
-        self.assertIn("No link to a privacy policy was found on the page", self.markdown(report))
+        self.assertEqual(findings[3].outcome, "no privacy policy link found on your page")
+        self.assertIn("No link to a privacy policy was found on your page", self.markdown(report))
         report.policy = policy.PolicyCheck(True, "Privacy", "https://www.example.com/privacy.pdf",
                                            problem="it is a PDF, which this check does not read")
         findings = dpdp.check(report)
@@ -699,6 +759,264 @@ class DpdpTest(unittest.TestCase):
         self.assertNotIn("<script>", text)
         self.assertIn("&lt;script&gt;x()&lt;/script&gt; \\| \\*cookies\\*", text)
         self.assertIn("| `a\\|b` |", text)
+
+
+class TagBalance(HTMLParser):
+    VOID = {"meta", "link", "br", "img", "hr", "input"}
+
+    def __init__(self):
+        super().__init__()
+        self.stack, self.errors = [], []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.VOID:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack.pop() != tag:
+            self.errors.append(tag)
+
+
+class HtmlReportTest(unittest.TestCase):
+    def page(self, report):
+        return html_report.render(report, dpdp.check(report),
+                                  si.datetime(2026, 12, 3, 9, 5, tzinfo=si.timezone.utc))
+
+    def gdpr_report(self):
+        return make_report([tracker("_xa", "Example Analytics"),
+                            tracker("xid", "Example Ads", "marketing", "ads.example", True),
+                            make_cookie("prefs")], gdpr_check())
+
+    def test_inline_markdown(self):
+        self.assertEqual(html_report.inline("**not found**, `a\\|b<c>`, \\*x\\* and &lt;b&gt; & co"),
+                         "<strong>not found</strong>, <code>a|b&lt;c&gt;</code>, *x* and "
+                         "&lt;b&gt; &amp; co")
+
+    def test_failing_site(self):
+        page = self.page(self.gdpr_report())
+        self.assertIn('<h1 class="verdict is-fail">Your page has 3 automated flags</h1>', page)
+        self.assertIn('<p class="lede">5 checks need a person to look.</p>', page)
+        self.assertIn("DPDP consent report for one page: <code>https://www.example.com/</code>", page)
+        self.assertIn("This covers that one page, scanned once on 3 December 2026 at 09:05 UTC.", page)
+        self.assertIn("<dt>One page, one run</dt>", page)
+        self.assertNotIn("Not ready", page)
+        self.assertEqual(page.count('<article class="check '), 8)
+        self.assertEqual(page.count('<li class="cell is-fail">'), 3)
+        self.assertIn("decided that GDPR does not apply to this visitor", page)
+        self.assertIn("<li>Set your consent tool to ask visitors in India too", page)
+        self.assertIn("Tracking cookies set before any choice (2)", page)
+        self.assertIn("up to ₹50 crore", page)
+
+    def test_verdict_when_nothing_fails(self):
+        report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject all"]))
+        self.assertEqual(html_report.verdict(report, dpdp.check(report)),
+                         ("hand", "Your page has no automated flags",
+                          "5 checks need a person to look. 3 checks passed."))
+
+    def test_verdict_for_a_blank_page(self):
+        report = make_report([], consent.ConsentCheck(False, None, None, None, None))
+        report.page_words = 0
+        self.assertEqual(html_report.verdict(report, dpdp.check(report))[:2],
+                         ("blank", "Your page could not be checked"))
+
+    def test_page_text_is_escaped(self):
+        report = make_report([make_cookie("<img src=x onerror=alert(1)>")],
+                             banner(["Accept"], ["Reject"], text="<script>alert(1)</script> & *x*"))
+        report.policy = policy.PolicyCheck(True, "<b>Privacy</b>", "https://www.example.com/p",
+                                           url="https://www.example.com/p?a=1&b=<2>", read=True,
+                                           words=900, english=True, topics={"data": "<i>We</i> collect"})
+        page = self.page(report)
+        for raw in ("<script>alert", "<img", "<b>Privacy", "<i>We", "b=<2>"):
+            self.assertNotIn(raw, page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; *x*", page)
+        self.assertIn("<code>&lt;img src=x onerror=alert(1)&gt;</code>", page)
+
+    def test_self_contained_and_well_formed(self):
+        page = self.page(self.gdpr_report())
+        for loads in ("<script", "<link", "<img", "src=", "@import", "url("):
+            self.assertNotIn(loads, page)  # nothing fetched from the network
+        balance = TagBalance()
+        balance.feed(page)
+        self.assertEqual((balance.errors, balance.stack), ([], []))
+
+
+class NoRealNamesTest(unittest.TestCase):
+    """The README and the report code never name a real company. The cookie-vendor reference
+    data (data/ and consent.py's lists) and the tests that check it are the only exception."""
+    NAMES = re.compile(r"\b(bbc|cnn|spiegel|le ?monde|flipkart|amazon|airtel|swiggy|zomato|ndtv|myntra|"
+                       r"nykaa|makemytrip|google|facebook|microsoft|onetrust|sourcepoint|cookiebot|"
+                       r"didomi|usercentrics|quantcast|trustarc|xandr|doubleclick|chartbeat|criteo|"
+                       r"hotjar)\b", re.I)
+
+    def test_docs_and_report_code(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("README.md", "site_inspect.py", "dpdp.py", "html_report.py", "policy.py",
+                     "demo_web.py", "demo_site/index.html", "demo_site/privacy.html"):
+            with open(os.path.join(here, name), encoding="utf-8") as f:
+                self.assertEqual(self.NAMES.findall(f.read()), [], name)
+
+
+class FormParts(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.buttons, self.fields, self.frames = [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "button":
+            self.buttons.append((attrs.get("name"), attrs.get("value"), attrs.get("aria-pressed")))
+        elif tag in ("input", "textarea", "select") or "contenteditable" in attrs:
+            self.fields.append(tag)
+        elif tag == "iframe":
+            self.frames.append(attrs.get("src"))
+
+
+def form_parts(page):
+    parts = FormParts()
+    parts.feed(page)
+    return parts
+
+
+class DemoPageTest(unittest.TestCase):
+    def test_three_fixed_buttons_and_nowhere_to_type(self):
+        parts = form_parts(demo_web.home_page())
+        self.assertEqual(parts.fields, [])
+        self.assertEqual(parts.buttons, [("site", "example", "false"), ("site", "portfolio", "false"),
+                                         ("site", "sample", "false")])
+        self.assertEqual(parts.frames, [])
+
+    def test_chosen_site_loads_its_report_underneath(self):
+        page = demo_web.home_page("portfolio")
+        parts = form_parts(page)
+        self.assertIn(("site", "portfolio", "true"), parts.buttons)
+        self.assertEqual(parts.frames, ["/report/portfolio"])
+        self.assertIn("Scanning harshineeshree-portfolio.vercel.app.", page)
+        balance = TagBalance()
+        balance.feed(page)
+        self.assertEqual((balance.errors, balance.stack), ([], []))
+
+    def test_only_the_three_sites_map_to_urls(self):
+        self.assertEqual(demo_web.target("example", "https://demo.test/"), "https://example.com/")
+        self.assertEqual(demo_web.target("portfolio", "https://demo.test/"),
+                         "https://harshineeshree-portfolio.vercel.app")
+        self.assertEqual(demo_web.target("sample", "https://demo.test/"), "https://demo.test/sample/")
+        for other in ("https://evil.example/", "../example", ""):
+            with self.assertRaises(KeyError):
+                demo_web.target(other, "https://demo.test/")
+
+    def test_cached_reports_expire(self):
+        self.assertFalse(demo_web.fresh(None))
+        self.assertTrue(demo_web.fresh({"at": 1000.0, "html": ""}, now=1000.0 + 60))
+        self.assertFalse(demo_web.fresh({"at": 1000.0, "html": ""}, now=1000.0 + demo_web.KEEP_SECONDS))
+
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError:
+    TestClient = None
+
+
+@unittest.skipIf(TestClient is None, "fastapi is not installed")
+class DemoAppTest(unittest.TestCase):
+    def client(self, get_report):
+        return TestClient(demo_web.build_app(get_report))
+
+    def test_routes(self):
+        calls = []
+
+        async def get_report(site_id, base_url):
+            calls.append((site_id, base_url))
+            return "<!doctype html><p>report</p>"
+
+        client = self.client(get_report)
+        home = client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("script-src 'sha256-", home.headers["content-security-policy"])
+        self.assertEqual(form_parts(home.text).fields, [])
+        report = client.get("/report/sample")
+        self.assertEqual((report.status_code, report.text), (200, "<!doctype html><p>report</p>"))
+        self.assertIn("frame-ancestors 'self'", report.headers["content-security-policy"])
+        self.assertEqual(calls, [("sample", "http://testserver/")])
+        for path in ("/?site=elsewhere", "/report/elsewhere", "/report/https:%2F%2Fevil.example"):
+            self.assertEqual(client.get(path).status_code, 404, path)
+        self.assertEqual(len(calls), 1)  # nothing else was scanned
+        self.assertIn("Accept and continue", client.get("/sample/").text)
+        self.assertIn("Disallow: /report/", client.get("/robots.txt").text)
+
+    def test_public_url_is_used_for_the_sample_shop(self):
+        calls = []
+
+        async def get_report(site_id, base_url):
+            calls.append(base_url)
+            return "<p>r</p>"
+
+        client = TestClient(demo_web.build_app(get_report, "https://demo.test"))
+        client.get("/report/sample", headers={"Host": "attacker.example"})
+        self.assertEqual(calls, ["https://demo.test"])
+        with mock.patch.dict(os.environ, {"PUBLIC_URL": "", "RENDER_EXTERNAL_URL": "https://d.test"}):
+            self.assertEqual(demo_web.public_url_from_env(), "https://d.test")
+        with mock.patch.dict(os.environ, {"PUBLIC_URL": "", "RENDER_EXTERNAL_URL": ""}):
+            self.assertIsNone(demo_web.public_url_from_env())
+
+    def test_scan_errors_become_a_message(self):
+        async def failing(site_id, base_url):
+            raise demo_web.ScanFailed("could not load the page: timed out")
+
+        async def crashing(site_id, base_url):
+            raise RuntimeError("secret internal detail")
+
+        page = self.client(failing).get("/report/example")
+        self.assertEqual(page.status_code, 502)
+        self.assertIn("The scan of example.com stopped: could not load the page: timed out.", page.text)
+        with contextlib.redirect_stderr(io.StringIO()):
+            page = self.client(crashing).get("/report/example")
+        self.assertIn("the scanner hit an unexpected error", page.text)
+        self.assertNotIn("secret", page.text)
+
+
+class DemoSampleShopTest(unittest.TestCase):
+    """The made-up shop, scanned through the same code path the demo uses."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                pw.chromium.launch().close()
+        except Exception as err:  # noqa: BLE001
+            raise unittest.SkipTest(f"browser mode unavailable: {err}")
+        handler = functools.partial(QuietFiles, directory=str(demo_web.SITE_DIR))
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{cls.server.server_address[1]}/"
+        cls.page = demo_web.scan_to_html(url)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_report_has_the_planted_gaps(self):
+        self.assertIn(">Your page has 4 automated flags</h1>", self.page)
+        self.assertEqual([self.page.count(f'<li class="cell is-{kind}">') for kind in ("fail", "pass", "hand")],
+                         [4, 2, 2])
+
+    def test_report_names_no_real_company(self):
+        self.assertEqual(NoRealNamesTest.NAMES.findall(self.page), [])
+
+    def test_local_runner_scans_one_site_at_a_time_and_caches(self):
+        get_report = demo_web.local_report_source()
+        with mock.patch.object(demo_web, "scan_to_html", return_value="<p>r</p>") as scan:
+            async def twice():
+                return await asyncio.gather(get_report("example", "http://x/"),
+                                            get_report("example", "http://x/"))
+            self.assertEqual(asyncio.run(twice()), ["<p>r</p>", "<p>r</p>"])
+        scan.assert_called_once_with("https://example.com/")
+
+
+class QuietFiles(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
 
 
 class ClassifyTest(unittest.TestCase):
@@ -797,7 +1115,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((c.name, c.value), ("", "justvalue"))
 
     def test_site_of(self):
-        self.assertEqual(si.site_of("www.bbc.co.uk"), "bbc.co.uk")
+        self.assertEqual(si.site_of("www.example.co.uk"), "example.co.uk")
         self.assertEqual(si.site_of("a.b.example.com"), "example.com")
         self.assertEqual(si.site_of("127.0.0.1"), "127.0.0.1")
         self.assertEqual(si.site_of("localhost"), "localhost")

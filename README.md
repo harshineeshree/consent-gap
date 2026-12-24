@@ -9,6 +9,7 @@ python site_inspect.py example.com              # static fetch, standard library
 python site_inspect.py example.com --browser    # headless Chromium, with the banner check
 python site_inspect.py example.com --json       # machine-readable report
 python site_inspect.py example.com --dpdp report.md   # DPDP consent report (Markdown)
+python site_inspect.py example.com --report report.html   # the same checks as a readable web page
 python site_inspect.py example.com --browser --no-policy   # skip opening the privacy policy
 ```
 
@@ -44,7 +45,7 @@ of ad-tech domains in `consent.py`. Analytics and marketing cookies count as
 tracking and are flagged:
 
 ```
-_ga=GA1.1.123.456  [TRACKING: analytics (Google Analytics), set without consent]
+_xa=EX1.123  [TRACKING: analytics (Example Analytics), set without consent]
 ```
 
 Generic names such as `fr` or `uid` only count on the vendor's own domain,
@@ -55,39 +56,31 @@ by hand.
 **The banner (browser mode).** After the page settles, the tool looks in the
 page, in open shadow roots and in every on-screen iframe for a visible
 element that talks about cookies or consent and holds a visible accept or
-reject button. It also recognises the markup and scripts of about 25 consent
-managers (OneTrust, Cookiebot, Didomi, Sourcepoint, Usercentrics and
-others), and asks an IAB TCF consent manager, if present, whether it thinks
+reject button. It also recognises the markup and scripts of about 25 widely
+used consent managers, and asks an IAB TCF consent manager, if present, whether it thinks
 GDPR applies. It reports where the banner is, its text, the buttons it found,
 and whether a reject button sits next to the accept button.
 
 ```
 Consent check (nothing clicked, fresh browser profile)
   Banner: none visible
-  Consent manager: Sourcepoint (loaded, but no banner on screen)
+  Consent manager: Example CMP (loaded, but no banner on screen)
   IAB TCF: the consent manager says GDPR does not apply to this visitor, no consent UI shown, CMP id 6
-  Tracking cookies set without consent: 32 of 57
+  Tracking cookies set without consent: 12 of 30
 ```
 
-### Results
-
-Measured from India on 2026-12-18. Many sites decide by the visitor's
-country whether to show a banner, so results elsewhere will differ.
-
-| Site | Banner | Tracking cookies before consent |
-|---|---|---|
-| bbc.co.uk | none; Sourcepoint loaded, TCF says GDPR does not apply | 32 of 57 |
-| edition.cnn.com | none; OneTrust loaded | over 100 of about 200 (varies with the ads) |
-| www.spiegel.de | yes, Sourcepoint iframe; accept and settings, no reject | 0 of 4 |
-| www.lemonde.fr | yes, page overlay; accept, reject and settings | 0 of 10 |
+Many sites decide by the visitor's country whether to show a banner, so run
+the check from the country you care about.
 
 ## DPDP report
 
 `--dpdp FILE` turns the browser findings into a report against India's
 Digital Personal Data Protection Act, 2023 and the DPDP Rules, 2025, written
-as Markdown (`-` prints it). It opens with a plain-English summary of what
-the site does wrong and what to fix, then gives each requirement a result
-with the evidence behind it:
+as Markdown (`-` prints it). It speaks to the site owner about the one page
+that was scanned, in one run: a plain-English summary of what the scan found
+and what to fix, how many automated flags the page has and how many checks
+need a person to look, then each requirement with its result and the
+evidence behind it:
 
 | Requirement | Reference | How it is decided |
 |---|---|---|
@@ -100,12 +93,23 @@ with the evidence behind it:
 | Contact for privacy questions and complaints | s.6(3), s.8(9), s.8(10) | a privacy contact, a way to reach it, a grievance route |
 | No tracking or targeted ads aimed at children | s.9(1), s.9(3) | always by hand; the policy's age limit is evidence |
 
-Results are PASS, FAIL, NOT APPLICABLE or CHECK BY HAND. A check never gets
+Results are PASS, FAIL (an automated flag), NOT APPLICABLE or CHECK BY HAND.
+A check never gets
 a made-up result: it falls back to CHECK BY HAND when unidentified
 third-party cookies leave it open, when the policy cannot be read, or when
 the page shows the browser almost no text (usually a block, where seeing no
 tracking proves nothing). Section references were checked against the text
 of the Act.
+
+`--report FILE` writes the same checks as a self-contained HTML page for
+readers who will never open a terminal. It opens with the counts (how many
+automated flags the page has, how many checks need a person to look) and a
+reminder that it covers one page in one run, then a strip showing all eight
+results at a glance, the plain-English summary and what to fix,
+then each check with its result, the evidence and what the law asks. The
+cookie tables and scan details sit at the end. The page loads nothing from
+the network, so it works offline, prints cleanly and tracks no one.
+`--report` and `--dpdp` can be used together on one scan.
 
 ### Privacy notice check
 
@@ -139,6 +143,30 @@ the Rules were notified, and the report says so: until then a FAIL shows
 what has to change by that date. It is an automated technical check, not
 legal advice.
 
+## Live demo
+
+A public page runs the same scan on three fixed pages: example.com, the
+author's portfolio, and a made-up shop with gaps on purpose (`demo_site/`).
+It has no box to type an address, and the server accepts only those three,
+so the demo cannot be pointed at anyone else's site. Each button runs
+`site_inspect.py --report` and shows the report underneath. A page's latest
+report is reused for 15 minutes, so repeat clicks don't start new browsers.
+
+Run it on your own machine (needs `python -m pip install "fastapi[standard]"`):
+
+```
+python demo_web.py        # then open http://127.0.0.1:8000
+```
+
+It runs online as one free web service built from the `Dockerfile`
+(Python, the scanner and a headless Chromium). `render.yaml` describes the
+service, so creating it takes one link:
+<https://render.com/deploy?repo=https://github.com/harshineeshree/consent-gap>.
+Free services sleep after 15 idle minutes, so the first visit after a quiet
+spell takes about a minute to wake the page before the scan starts.
+
+The command line is unchanged and still scans any URL.
+
 ## Install
 
 Tested with Python 3.12. Static mode needs nothing else. Browser mode needs
@@ -154,7 +182,11 @@ python -m playwright install chromium
 - `site_inspect.py`: fetching, both modes, the report and the command line
 - `consent.py`: cookie classification and the banner check
 - `policy.py`: finding and reading the privacy policy
-- `dpdp.py`: the DPDP report
+- `dpdp.py`: the DPDP checks and the Markdown report
+- `html_report.py`: the HTML report
+- `demo_web.py`: the demo page, its three fixed sites and a local runner
+- `Dockerfile`, `render.yaml`: the demo as a free web service
+- `demo_site/`: the made-up shop the demo scans
 - `data/`: the Open Cookie Database and its license
 - `test_site_inspect.py`: tests
 
@@ -170,7 +202,10 @@ iframe, in a shadow root, consent-manager markup without buttons, a TCF
 consent manager, and cookie links in a footer that must not count as a
 banner. Others serve privacy policies: a summary page leading to the full
 policy, a GDPR-style policy, a CAPTCHA, a policy in German and an empty app
-shell. They are skipped when Playwright or Chromium is missing.
+shell. They are skipped when Playwright or Chromium is missing. The demo
+tests check that the page has nowhere to type an address, that the server
+accepts only the three fixed sites, and that the made-up shop's report shows
+its four planted flags and names no real company.
 
 ## Limits
 

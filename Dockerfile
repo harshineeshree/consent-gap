@@ -1,0 +1,19 @@
+# The public demo (demo_web.py): the scanner, a headless Chromium and the web page.
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN pip install fastapi==0.168.4 uvicorn==0.58.0 playwright==1.66.0 \
+ && playwright install --with-deps chromium \
+ && useradd --create-home scanner
+
+WORKDIR /app
+COPY site_inspect.py consent.py dpdp.py policy.py html_report.py demo_web.py ./
+COPY data/ data/
+COPY demo_site/ demo_site/
+
+# The browser loads other people's pages, so it runs without root.
+USER scanner
+ENV HOST=0.0.0.0 PORT=10000
+EXPOSE 10000
+CMD ["python", "demo_web.py"]

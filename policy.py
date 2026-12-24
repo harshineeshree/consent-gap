@@ -214,7 +214,7 @@ def find_link(links: list[dict], rel_policy: str | None, page_url: str) -> dict 
             continue
         score += (10 if path_hint else 0) + (5 if link.get("footer") else 0)
         # Prefer the main policy to a product's: "Privacy Policy" at /privacy over
-        # "Airtel Finance Privacy Policy" at /finance/personal-loan/privacy-policy.
+        # "Shop Finance Privacy Policy" at /finance/personal-loan/privacy-policy.
         depth = len([part for part in urllib.parse.urlsplit(href).path.split("/") if part])
         score -= 3 * max(0, len(text.split()) - 3) + 2 * max(0, depth - 1)
         if score > best_score:
