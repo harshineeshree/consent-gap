@@ -4,9 +4,14 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
-# One command per step, so a failed build names the step that broke. pip and Playwright run
+# One task per step, so a failed build names the step that broke. pip and Playwright run
 # through `python -m`, which does not depend on their launcher scripts being on PATH.
 RUN python -m pip install fastapi==0.168.4 uvicorn==0.58.0 playwright==1.66.0
+# Playwright's bundled Node needs libatomic.so.1, which the slim image lacks; without it every
+# `playwright` command fails with exit code 127 before it can install anything.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/*
 RUN python -m playwright install-deps chromium
 RUN python -m playwright install chromium
 RUN useradd --create-home --uid 10001 scanner
