@@ -871,7 +871,7 @@ class NoRealNamesTest(unittest.TestCase):
     def test_docs_and_report_code(self):
         here = os.path.dirname(os.path.abspath(__file__))
         for name in ("README.md", "site_inspect.py", "dpdp.py", "html_report.py", "policy.py",
-                     "demo_web.py", "demo_site/index.html", "demo_site/privacy.html"):
+                     "demo_web.py", "demo_site/index.html", "demo_site/privacy.html", "LICENSE"):
             with open(os.path.join(here, name), encoding="utf-8") as f:
                 self.assertEqual(self.NAMES.findall(f.read()), [], name)
 
@@ -931,6 +931,14 @@ class DemoPageTest(unittest.TestCase):
                      demo_web.message_page("Not found", "There is nothing at this address.")):
             footer = page.split("<footer>", 1)[1].split("</footer>", 1)[0]
             self.assertIn(f"<p>{note}</p>", footer)
+        for page in (demo_web.home_page(), demo_web.home_page("sample")):
+            self.assertEqual(page.count(note), 2)  # the picker card and the footer
+            card = page.split('<div class="card picker">', 1)[1].split("</div>", 1)[0]
+            self.assertIn(f'<p class="owner-note">{note}</p>', card)
+            self.assertLess(card.index('class="note"'), card.index('class="owner-note"'))
+            self.assertLess(card.index('class="owner-note"'), card.index('class="licence-note"'))
+            self.assertIn('<a href="https://github.com/harshineeshree/consent-gap/blob/main/LICENSE">'
+                          "See the licence</a>.", card)
         here = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(here, "README.md"), encoding="utf-8") as f:
             limits = f.read().split("## Limits", 1)[1].split("\n## ", 1)[0]

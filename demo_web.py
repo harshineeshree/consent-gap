@@ -23,8 +23,10 @@ from pathlib import Path
 
 SITE_DIR = Path(__file__).with_name("demo_site")  # the made-up shop, served at /sample/
 SOURCE_URL = "https://github.com/harshineeshree/consent-gap"
+LICENCE_URL = SOURCE_URL + "/blob/main/LICENSE"
 KEEP_SECONDS = 15 * 60  # a page's latest report is reused for this long
-OWNERSHIP_NOTE = "If you scan a site you don't own, that report is yours, not this project's."  # in the footer of every page
+# In the footer of every page, and set off in a box in the picker card on the home page.
+OWNERSHIP_NOTE = "If you scan a site you don't own, that report is yours, not this project's."
 
 # Site id -> (button text, what it is, URL). The made-up shop has no URL of its own: this app
 # serves it at /sample/, so its address depends on where the app runs.
@@ -123,6 +125,9 @@ h1 { font-size: clamp(2.3rem, 4.6vw, 3.75rem); font-weight: 700; line-height: 1.
 .picked { flex: none; font-size: .75rem; font-weight: 700; letter-spacing: .04em; color: var(--maroon); }
 .note { margin: 1.25rem 0 0; padding-top: 1rem; border-top: 1px solid var(--line-soft); font-size: .85rem;
   color: var(--muted); }
+.owner-note { margin: 1rem 0 0; padding: .6rem .8rem; font-size: .85rem; line-height: 1.5; color: var(--maroon);
+  background: var(--maroon-wash); border-left: 3px solid var(--maroon); border-radius: 4px; }
+.licence-note { margin: .6rem 0 0; font-size: .8rem; line-height: 1.5; color: var(--muted); }
 
 /* The report, in its own card under a thin strip */
 .report { margin-top: 2.5rem; overflow: hidden; }
@@ -266,6 +271,9 @@ def home_page(selected: str | None = None) -> str:
     <p class="note">Only these three pages can be scanned here. To scan any other page, run the
     command-line tool from the <a href="{SOURCE_URL}">source code</a>. The sample shop is made up
     for this demo; you can <a href="/sample/">open it</a> to see what the scanner sees.</p>
+    <p class="owner-note">{OWNERSHIP_NOTE}</p>
+    <p class="licence-note">Free to use. Run it on sites you own or have permission to scan.
+    <a href="{LICENCE_URL}">See the licence</a>.</p>
   </div>
 </div>
 {result}

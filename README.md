@@ -1,5 +1,7 @@
 # consent-gap
 
+Free to use; run it only on sites you own or have permission to scan. See the [licence](LICENSE).
+
 List every script a web page loads and every cookie it sets, check whether
 the page shows a cookie consent banner, and flag every tracking cookie set
 before the visitor made any consent choice.

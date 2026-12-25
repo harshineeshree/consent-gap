@@ -1,0 +1,19 @@
+consent-gap licence
+
+This is the licence for the consent-gap code by harshineeshree. It is written in plain English
+on purpose.
+
+1. You may use, copy and change this code for free, including at work.
+
+2. It comes as is, with no warranty.
+
+3. Run it only on sites you own or have permission to scan.
+
+4. Whoever runs it is responsible for which sites they scan and for what they do with the
+   results.
+
+5. The author is not responsible for reports made by other people, or for how those reports
+   are used.
+
+The cookie data in the data/ folder is not covered by this licence. It comes from the Open
+Cookie Database and keeps its own licence, Apache 2.0, in data/open-cookie-database.LICENSE.
