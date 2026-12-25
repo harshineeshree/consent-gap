@@ -27,13 +27,14 @@ SHORT = {
     "Contact for privacy questions and complaints": "Privacy contact",
     "No tracking or targeted ads aimed at children": "Children",
 }
-# How each result reads, with a symbol so it never depends on colour alone.
+# How each result reads. The word is always printed, so a result never depends on colour.
 RESULTS = {
-    PASS: ("pass", "✓", "Pass"),
-    FAIL: ("fail", "✕", "Fail"),
-    MANUAL: ("hand", "?", "Check by hand"),
-    NOT_APPLICABLE: ("na", "–", "Not applicable"),
+    PASS: ("pass", "Pass"),
+    FAIL: ("fail", "Fail"),
+    MANUAL: ("hand", "Check by hand"),
+    NOT_APPLICABLE: ("na", "Not applicable"),
 }
+SCOPE_NOTE = "One page, one run"  # shown under the headline; the other notes form the footer band
 
 _TOKEN = re.compile(r"\\(.)|`([^`]*)`|\*\*|[^\\`*]+|.", re.S)
 
@@ -97,24 +98,29 @@ def render(r, findings: list[dpdp.Finding], scanned_at: datetime) -> str:
     kind, headline, lede = verdict(r, findings)
     blocks, fixes = dpdp.summary_parts(r, findings)
     when = f"{scanned_at:%d %B %Y} at {scanned_at:%H:%M} UTC".lstrip("0")
+    flags = dpdp.tally(findings)[0]
+    headline_html = _e(headline)
+    if flags:  # the number of flags is the one part of the headline set in red
+        phrase = _e(dpdp.flags_text(flags))
+        headline_html = headline_html.replace(phrase, f"<span class=\"flags\">{phrase}</span>", 1)
 
     strip = "".join(
         f"<li class=\"cell is-{RESULTS[f.result][0]}\"><a href=\"#check-{i}\">"
         f"<span class=\"cell-num\">{i}</span>"
         f"<span class=\"cell-name\">{_e(SHORT.get(f.title, f.title))}</span>"
-        f"<span class=\"cell-result\"><span aria-hidden=\"true\">{RESULTS[f.result][1]}</span> "
-        f"{RESULTS[f.result][2]}</span></a></li>"
+        f"<span class=\"cell-result\">{RESULTS[f.result][1]}</span></a></li>"
         for i, f in enumerate(findings, 1))
+    rows = (len(findings) + 1) // 2  # the strip fills its two columns top to bottom
 
     checks = []
     for i, f in enumerate(findings, 1):
-        css, symbol, word = RESULTS[f.result]
+        css, word = RESULTS[f.result]
         evidence = "".join(f"<li>{inline(line)}</li>" for line in f.evidence if line)
         checks.append(f"""
 <article class="check is-{css}" id="check-{i}" aria-labelledby="check-{i}-title">
   <header class="check-head">
     <h3 id="check-{i}-title"><span class="check-num">{i}.</span> {_e(f.title)}</h3>
-    <p class="result"><span aria-hidden="true">{symbol}</span> {word}</p>
+    <p class="result">{word}</p>
   </header>
   <p class="finding">{inline(_sentence(f.outcome))}.</p>
   {f'<h4>What the scan found</h4><ul class="evidence">{evidence}</ul>' if evidence else ''}
@@ -127,8 +133,11 @@ def render(r, findings: list[dpdp.Finding], scanned_at: datetime) -> str:
                 "<h2 id=\"fixes-title\">What to fix</h2><ol>"
                 + "".join(f"<li>{inline(fix)}</li>" for fix in fixes) + "</ol></section>"
                 if fixes else "")
+    notes = dpdp.context_notes()
+    scope_note = "".join(f"<p class=\"scope-note\"><strong>{_e(title)}.</strong> {inline(text)}</p>"
+                         for title, text in notes if title == SCOPE_NOTE)
     context = "".join(f"<div><dt>{_e(title)}</dt><dd>{inline(text)}</dd></div>"
-                      for title, text in dpdp.context_notes())
+                      for title, text in notes if title != SCOPE_NOTE)
 
     tracking = sorted((c for c in r.cookies if c.tracking_without_consent),
                       key=lambda c: (c.vendor or "", c.name))
@@ -175,24 +184,30 @@ def render(r, findings: list[dpdp.Finding], scanned_at: datetime) -> str:
 </head>
 <body>
 <main>
-<header class="top">
+<header class="masthead">
+  <p class="paper">Consent Gap</p>
   <p class="subject">DPDP consent report for one page: <code>{_e(r.final_url)}</code></p>
-  <h1 class="verdict is-{kind}">{_e(headline)}</h1>
+</header>
+
+<header class="top">
+  <h1 class="verdict is-{kind}">{headline_html}</h1>
   <p class="lede">{_e(lede)}</p>
   <p class="scope">This covers that one page, scanned once on {when}. Other pages of your site,
   and later runs, can give different results.</p>
+  {scope_note}
 </header>
 
 <nav class="strip" aria-label="All checks at a glance">
-  <ol>{strip}</ol>
+  <ol style="--rows: {rows}">{strip}</ol>
 </nav>
 
+<div class="body{' has-fixes' if fixes else ''}">
 <section class="summary" aria-labelledby="summary-title">
   <h2 id="summary-title">What the scan found on your page</h2>
   {''.join(f'<p>{inline(block)}</p>' for block in blocks)}
 </section>
-
 {fix_list}
+</div>
 
 <section class="context" aria-labelledby="context-title">
   <h2 id="context-title">Before you act on this</h2>
@@ -239,103 +254,155 @@ def render(r, findings: list[dpdp.Finding], scanned_at: datetime) -> str:
 CSS = """
 :root {
   color-scheme: light;
-  --paper: #ffffff;
-  --ink: #1f2330;
-  --muted: #5a6072;
-  --rule: #d9dbe3;
-  --violet: #4b3aa6;      /* the violet of an Indian office rubber stamp */
-  --violet-wash: #f1effa;
-  --fail: #a4251c;  --fail-wash: #fbeceb;
-  --pass: #1d6b3c;  --pass-wash: #e9f4ed;
-  --hand: #855400;  --hand-wash: #fdf3dc;
-  --na: #5a6072;    --na-wash: #eef0f4;
-  --serif: "Iowan Old Style", "Charter", "Sitka Text", Cambria, Georgia, serif;
+  --paper: #FCFAF4;   /* cream stock */
+  --ink: #1c1a17;     /* near-black, a little warm */
+  --grey: #6b675e;    /* quiet: passes, notes, captions */
+  --hair: #d8d1c2;    /* hairlines between items */
+  --red: #8A1C1C;     /* the only colour: automated flags */
+  --serif: "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
   --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", monospace;
 }
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); }
-body { margin: 0; font: 18px/1.6 var(--serif); font-variant-numeric: lining-nums; }
-main { max-width: 46rem; margin: 0 auto; padding: 3rem 1.5rem 4rem; }
-h1, h2, h3, h4 { line-height: 1.2; margin: 0; font-weight: 700; }
-h2 { font-size: 1.5rem; margin: 3rem 0 1rem; padding-top: .75rem; border-top: 3px solid var(--violet); }
-h3 { font-size: 1.1667rem; }
-h4 { font-size: 1rem; margin: 1.25rem 0 .25rem; }
+body { margin: 0; font: 18px/1.6 var(--serif); }
+main { max-width: 64rem; margin: 0 auto; padding: 2.25rem 2rem 4rem; }
+h1, h2, h3, h4 { line-height: 1.2; margin: 0; }
 p, ul, ol, dl { margin: 0 0 1rem; }
-ul, ol { padding-left: 1.4rem; }
+ul, ol { padding-left: 1.3rem; }
 li { margin-bottom: .4rem; }
-a { color: var(--violet); }
-a:focus-visible, summary:focus-visible { outline: 3px solid var(--violet); outline-offset: 2px; border-radius: 2px; }
-code { font: .85em var(--mono); background: #f3f4f7; padding: .05em .3em; border-radius: 3px; overflow-wrap: anywhere; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .15em; }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+code { font: .82em var(--mono); overflow-wrap: anywhere; }
 
-.subject { color: var(--muted); margin-bottom: .5rem; }
-.subject strong { color: var(--ink); }
-.verdict { font-size: clamp(2.25rem, 6vw, 3.33rem); letter-spacing: -.01em; margin-bottom: .75rem; }
-.verdict.is-fail { color: var(--fail); }
-.verdict.is-pass { color: var(--pass); }
-.verdict.is-hand { color: var(--hand); }
-.verdict.is-blank { color: var(--muted); }
-.lede { font-size: 1.1667rem; margin-bottom: .5rem; }
-.scope { color: var(--muted); }
+/* Masthead, a double rule, then the dateline */
+.masthead { text-align: center; }
+.paper { font-size: clamp(2rem, 5vw, 3.1rem); font-weight: 700; line-height: 1; letter-spacing: .01em;
+  margin: 0; padding-bottom: .75rem; border-bottom: 5px double var(--ink); }
+.subject { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--ink); font-size: .9rem;
+  font-style: italic; color: var(--grey); }
+.subject code { font-style: normal; color: var(--ink); }
 
-.strip ol { list-style: none; padding: 0; margin: 2rem 0 0; display: grid; gap: .5rem;
-  grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.strip li { margin: 0; }
-.strip a { display: flex; flex-direction: column; height: 100%; padding: .6rem .7rem .7rem;
-  border-top: 6px solid var(--c); background: var(--w); color: var(--ink); text-decoration: none; }
+/* The verdict */
+.top { padding-top: 2.5rem; }
+.verdict { font-size: clamp(2.6rem, 7.5vw, 5.25rem); font-weight: 400; line-height: 1.03;
+  letter-spacing: -.02em; margin: 0 0 1.25rem; text-wrap: balance; }
+.flags { color: var(--red); }
+.lede { font-size: 1.4rem; line-height: 1.45; max-width: 40rem; margin-bottom: .75rem; }
+.scope, .scope-note { color: var(--grey); max-width: 40rem; }
+.scope { font-style: italic; margin-bottom: .5rem; }
+.scope-note { font-size: .9rem; }
+.scope-note strong { color: var(--ink); }
+
+/* The eight checks: two columns filled top to bottom, hairlines between */
+.strip { margin-top: 2.75rem; }
+.strip ol { position: relative; list-style: none; margin: 0; padding: 0; display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(var(--rows, 4), auto);
+  grid-auto-flow: column; column-gap: 3rem; border-top: 1px solid var(--ink); }
+.strip ol::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%;
+  border-left: 1px solid var(--hair); }
+.strip li { margin: 0; border-bottom: 1px solid var(--hair); }
+.strip a { display: grid; grid-template-columns: 1.9rem minmax(0, 1fr); padding: .8rem 0 .85rem;
+  color: var(--grey); text-decoration: none; }
 .strip a:hover .cell-name { text-decoration: underline; }
-.cell-num { font-size: 1.5rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
-.cell-name { font-size: .8889rem; line-height: 1.3; margin: .35rem 0 .5rem; flex: 1; }
-.cell-result { font-size: .8889rem; font-weight: 700; color: var(--c); }
-.is-pass { --c: var(--pass); --w: var(--pass-wash); }
-.is-fail { --c: var(--fail); --w: var(--fail-wash); }
-.is-hand { --c: var(--hand); --w: var(--hand-wash); }
-.is-na   { --c: var(--na);   --w: var(--na-wash); }
+.cell-name { font-size: 1.05rem; line-height: 1.3; }
+.cell-result { grid-column: 2; font-size: .9rem; margin-top: .4rem; }
 
-.fixes ol { padding-left: 1.6rem; }
-.fixes li::marker { font-weight: 700; color: var(--violet); }
+/* How a result reads, in the strip and on each check: a short rule above the word */
+.cell-result::before, .result::before { content: ""; display: block; width: 1.75rem;
+  margin-bottom: .3rem; border-top: 2px solid transparent; }
+.is-fail .cell-num, .is-fail .cell-name { color: var(--ink); font-weight: 700; }
+.is-fail .cell-result, .is-fail .result { color: var(--red); }
+.is-fail .cell-result::before, .is-fail .result::before { border-top-color: var(--red); }
+.is-hand a, .is-hand .result { color: var(--ink); font-style: italic; }
+.is-hand .cell-result::before, .is-hand .result::before { border-top: 2px dashed var(--ink); }
+.is-pass .result, .is-na .result { color: var(--grey); }
 
-.context dl { background: var(--violet-wash); padding: 1rem 1.25rem; margin: 0; }
-.context div + div { margin-top: .75rem; }
-.context dt { font-weight: 700; }
-.context dd { margin: 0; }
+/* What the scan found, beside what to fix */
+.body { margin-top: 3rem; }
+.body.has-fixes { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.body.has-fixes .summary { padding-right: 2.5rem; }
+.body.has-fixes .fixes { padding-left: 2.5rem; border-left: 1px solid var(--hair); }
+.body:not(.has-fixes) .summary p { max-width: 42rem; }
+.body h2 { font-size: 1.3rem; font-weight: 700; padding-top: .65rem; margin-bottom: .9rem;
+  border-top: 1px solid var(--ink); }
+.fixes ol { padding-left: 1.5rem; }
+.fixes li { margin-bottom: .6rem; }
 
-.note { color: var(--muted); font-size: .8889rem; }
-.check { border-top: 1px solid var(--rule); padding: 1.5rem 0 .5rem; scroll-margin-top: 1rem; }
-.check-head { display: flex; gap: 1rem; align-items: baseline; justify-content: space-between; }
-.check-num { color: var(--muted); }
-.result { flex: none; margin: 0; padding: .1rem .6rem; font-weight: 700; font-size: .8889rem;
-  color: var(--c); background: var(--w); border: 1px solid var(--c); border-radius: 3px; }
-.finding { font-size: 1.1667rem; margin: .5rem 0 0; }
-.evidence li::marker { color: var(--c); }
-.law { color: var(--muted); margin-bottom: .25rem; }
-.ref { color: var(--muted); font-size: .8889rem; }
+/* Footer band: three columns between a double rule and a rule */
+.context { margin-top: 3.5rem; padding-top: .9rem; border-top: 5px double var(--ink); }
+.context h2 { font-size: .95rem; font-weight: 400; font-style: italic; color: var(--grey); margin-bottom: .9rem; }
+.context dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0;
+  padding-bottom: 1.25rem; border-bottom: 1px solid var(--ink); }
+.context dl > div { padding: 0 1.5rem; }
+.context dl > div:first-child { padding-left: 0; }
+.context dl > div:last-child { padding-right: 0; }
+.context dl > div + div { border-left: 1px solid var(--hair); }
+.context dt { font-weight: 700; margin-bottom: .3rem; }
+.context dd { margin: 0; font-size: .9rem; line-height: 1.55; }
 
-.details h3 { margin: 2rem 0 .5rem; }
-details { border: 1px solid var(--rule); margin-bottom: .75rem; }
-summary { cursor: pointer; padding: .6rem .9rem; font-weight: 700; }
-details[open] summary { border-bottom: 1px solid var(--rule); }
-.table-wrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: .8889rem; }
-th, td { text-align: left; padding: .4rem .9rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
-th { font-weight: 700; }
-.scan div { display: grid; grid-template-columns: 9rem 1fr; gap: 1rem; padding: .4rem 0;
-  border-bottom: 1px solid var(--rule); }
-.scan dt { font-weight: 700; }
+/* Inside pages: every check in full, then the details */
+.checks > h2, .details > h2 { font-size: 1.6rem; font-weight: 700; margin: 4rem 0 .75rem;
+  padding-top: .7rem; border-top: 1px solid var(--ink); }
+.note { color: var(--grey); font-size: .9rem; font-style: italic; max-width: 44rem; }
+.check { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr); column-gap: 2.5rem;
+  border-top: 1px solid var(--hair); padding: 1.4rem 0 .6rem; scroll-margin-top: 1rem; }
+.check > * { grid-column: 2; max-width: 42rem; }
+.check-head { grid-column: 1; grid-row: 1 / span 20; }
+.check h3 { font-size: 1.2rem; font-weight: 400; margin-bottom: .6rem; }
+.check.is-fail h3 { font-weight: 700; }
+.check.is-hand h3 { font-style: italic; }
+.check.is-pass h3, .check.is-na h3 { color: var(--grey); }
+.check-num { color: var(--grey); }
+.result { margin: 0; font-size: .9rem; }
+.finding { font-size: 1.15rem; margin: 0; }
+.check h4 { font-size: .95rem; font-weight: 400; font-style: italic; color: var(--grey); margin: 1.1rem 0 .25rem; }
+.evidence li::marker { color: var(--grey); }
+.law { margin-bottom: .25rem; }
+.ref { color: var(--grey); font-size: .85rem; }
+
+.details h3 { font-size: 1.2rem; margin: 2rem 0 .5rem; }
+.details > ul { max-width: 44rem; }
+details { border-top: 1px solid var(--hair); }
+details:last-of-type { border-bottom: 1px solid var(--hair); }
+summary { cursor: pointer; padding: .7rem 0; font-weight: 700; }
+.table-wrap { overflow-x: auto; margin-bottom: 1rem; }
+table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+th, td { text-align: left; padding: .4rem 1.2rem .4rem 0; border-bottom: 1px solid var(--hair); vertical-align: top; }
+th { font-weight: 400; font-style: italic; color: var(--grey); border-bottom-color: var(--ink); }
+.scan div { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 1rem; padding: .45rem 0;
+  border-bottom: 1px solid var(--hair); }
+.scan dt { font-style: italic; color: var(--grey); }
 .scan dd { margin: 0; }
-footer { margin-top: 3rem; color: var(--muted); font-size: .8889rem; }
+footer { margin-top: 3rem; padding-top: .8rem; border-top: 1px solid var(--ink); text-align: center;
+  color: var(--grey); font-size: .85rem; font-style: italic; }
 
+@media (min-width: 40rem) { .flags { white-space: nowrap; } }
+@media (max-width: 48rem) {
+  .check { display: block; }
+  .check-head { margin-bottom: .6rem; }
+}
 @media (max-width: 40rem) {
   body { font-size: 17px; }
-  main { padding: 2rem 1rem 3rem; }
-  .strip ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .check-head { flex-direction: column; gap: .4rem; }
+  main { padding: 1.5rem 1rem 3rem; }
+  .body.has-fixes { display: block; }
+  .body.has-fixes .summary { padding-right: 0; }
+  .body.has-fixes .fixes { padding-left: 0; border-left: 0; margin-top: 2rem; }
+  .context dl { grid-template-columns: 1fr; }
+  .context dl > div { padding: 0; }
+  .context dl > div + div { border-left: 0; border-top: 1px solid var(--hair); margin-top: .9rem; padding-top: .9rem; }
   .scan div { grid-template-columns: 1fr; gap: 0; }
 }
+@media (max-width: 34rem) {
+  .strip ol { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-flow: row; }
+  .strip ol::before { display: none; }
+}
 @media print {
-  body { font-size: 11pt; }
+  html { background: none; }
+  body { font-size: 10.5pt; }
   main { max-width: none; padding: 0; }
-  .strip a, .context dl, .result { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  .check { break-inside: avoid; }
-  a { color: inherit; text-decoration: none; }
+  .flags, .is-fail .cell-result, .is-fail .result { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .checks { break-before: page; }
+  .strip li, .check, .context dl > div { break-inside: avoid; }
+  a { text-decoration: none; }
 }
 """

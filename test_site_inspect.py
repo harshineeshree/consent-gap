@@ -479,7 +479,7 @@ class ConsentEndToEndTest(ServerMixin, unittest.TestCase):
         self.assertEqual(out.getvalue().strip(),
                          f"HTML report written to {path}: 1 automated flag, 2 passed, 5 need a person to look.")
         self.assertTrue(page.startswith("<!doctype html>"))
-        self.assertIn(">Your page has 1 automated flag</h1>", page)
+        self.assertIn('>Your page has <span class="flags">1 automated flag</span></h1>', page)
         self.assertIn("5 checks need a person to look. 2 checks passed.", page)
 
     def test_html_and_markdown_reports_together(self):
@@ -794,11 +794,12 @@ class HtmlReportTest(unittest.TestCase):
 
     def test_failing_site(self):
         page = self.page(self.gdpr_report())
-        self.assertIn('<h1 class="verdict is-fail">Your page has 3 automated flags</h1>', page)
+        self.assertIn('<h1 class="verdict is-fail">Your page has <span class="flags">3 automated flags</span></h1>',
+                      page)
         self.assertIn('<p class="lede">5 checks need a person to look.</p>', page)
         self.assertIn("DPDP consent report for one page: <code>https://www.example.com/</code>", page)
         self.assertIn("This covers that one page, scanned once on 3 December 2026 at 09:05 UTC.", page)
-        self.assertIn("<dt>One page, one run</dt>", page)
+        self.assertIn('<p class="scope-note"><strong>One page, one run.</strong>', page)
         self.assertNotIn("Not ready", page)
         self.assertEqual(page.count('<article class="check '), 8)
         self.assertEqual(page.count('<li class="cell is-fail">'), 3)
@@ -806,6 +807,25 @@ class HtmlReportTest(unittest.TestCase):
         self.assertIn("<li>Set your consent tool to ask visitors in India too", page)
         self.assertIn("Tracking cookies set before any choice (2)", page)
         self.assertIn("up to ₹50 crore", page)
+
+    def test_editorial_layout(self):
+        page = self.page(self.gdpr_report())
+        top = page.split("<body>", 1)[1]
+        order = ['<p class="paper">Consent Gap</p>', '<h1 class="verdict', 'class="scope-note"',
+                 '<nav class="strip"', '<div class="body has-fixes">', 'id="summary-title"',
+                 'id="fixes-title"', '<section class="context"', '<section class="checks"', "<footer>"]
+        self.assertEqual([top.index(part) for part in order], sorted(top.index(part) for part in order))
+        band = page.split('<section class="context"', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r"<dt>([^<]+)</dt>", band),
+                         ["When this applies", "Penalties", "Not legal advice"])
+        self.assertIn('<ol style="--rows: 4">', page)
+        for symbol in ("✓", "✕"):
+            self.assertNotIn(symbol, page)
+        calm = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject all"]))
+        calm_page = self.page(calm)
+        self.assertIn(">Your page has no automated flags</h1>", calm_page)
+        self.assertNotIn('class="flags"', calm_page)
+        self.assertIn('<div class="body">', calm_page)  # no fixes, so one column
 
     def test_verdict_when_nothing_fails(self):
         report = make_report([make_cookie("prefs")], banner(["Accept"], ["Reject all"]))
@@ -1009,7 +1029,7 @@ class DemoSampleShopTest(unittest.TestCase):
         cls.server.server_close()
 
     def test_report_has_the_planted_gaps(self):
-        self.assertIn(">Your page has 4 automated flags</h1>", self.page)
+        self.assertIn('>Your page has <span class="flags">4 automated flags</span></h1>', self.page)
         self.assertEqual([self.page.count(f'<li class="cell is-{kind}">') for kind in ("fail", "pass", "hand")],
                          [4, 2, 2])
 
