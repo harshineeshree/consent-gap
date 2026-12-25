@@ -24,6 +24,7 @@ from pathlib import Path
 SITE_DIR = Path(__file__).with_name("demo_site")  # the made-up shop, served at /sample/
 SOURCE_URL = "https://github.com/harshineeshree/consent-gap"
 KEEP_SECONDS = 15 * 60  # a page's latest report is reused for this long
+OWNERSHIP_NOTE = "If you scan a site you don't own, that report is yours, not this project's."  # in the footer of every page
 
 # Site id -> (button text, what it is, URL). The made-up shop has no URL of its own: this app
 # serves it at /sample/, so its address depends on where the app runs.
@@ -205,6 +206,7 @@ def home_page(selected: str | None = None) -> str:
   <p>Each page's latest report is kept for 15 minutes, so a repeat click within that time shows
   the same scan. The scanner runs in a cloud data centre, so a site may show it something
   different from what visitors in India see.</p>
+  <p>{OWNERSHIP_NOTE}</p>
 </footer>
 <script>{SCRIPT}</script>
 </body>
@@ -218,7 +220,8 @@ def message_page(title: str, text: str) -> str:
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title><style>{CSS}</style></head>
-<body><div class="wrap"><h1>{html.escape(title)}</h1><p>{html.escape(text)}</p></div></body>
+<body><div class="wrap"><h1>{html.escape(title)}</h1><p>{html.escape(text)}</p></div>
+<footer><p>{OWNERSHIP_NOTE}</p></footer></body>
 </html>
 """
 

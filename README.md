@@ -223,6 +223,7 @@ its four planted flags and names no real company.
 - The privacy notice check matches phrases. It can miss a point worded in an
   unusual way and cannot judge clarity, so read the quotes it gives. It
   reads one policy, not every notice a site has.
+- If you scan a site you don't own, that report is yours, not this project's.
 
 ## License
 

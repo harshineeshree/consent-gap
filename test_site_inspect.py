@@ -904,6 +904,18 @@ class DemoPageTest(unittest.TestCase):
             with self.assertRaises(KeyError):
                 demo_web.target(other, "https://demo.test/")
 
+    def test_ownership_note_in_every_footer_and_the_readme(self):
+        note = "If you scan a site you don't own, that report is yours, not this project's."
+        self.assertEqual(demo_web.OWNERSHIP_NOTE, note)
+        for page in (demo_web.home_page(), demo_web.home_page("sample"),
+                     demo_web.message_page("Not found", "There is nothing at this address.")):
+            footer = page.split("<footer>", 1)[1].split("</footer>", 1)[0]
+            self.assertIn(f"<p>{note}</p>", footer)
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "README.md"), encoding="utf-8") as f:
+            limits = f.read().split("## Limits", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(f"- {note}", limits)
+
     def test_cached_reports_expire(self):
         self.assertFalse(demo_web.fresh(None))
         self.assertTrue(demo_web.fresh({"at": 1000.0, "html": ""}, now=1000.0 + 60))
