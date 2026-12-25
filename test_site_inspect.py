@@ -983,6 +983,48 @@ class DemoAppTest(unittest.TestCase):
         self.assertIn("Accept and continue", client.get("/sample/").text)
         self.assertIn("Disallow: /report/", client.get("/robots.txt").text)
 
+    def test_head_answers_like_get_on_every_page(self):
+        async def get_report(site_id, base_url):
+            return "<!doctype html><p>report</p>"
+
+        client = self.client(get_report)
+        for path in ("/", "/?site=sample", "/?site=elsewhere", "/report/sample", "/report/elsewhere",
+                     "/robots.txt", "/sample/", "/sample/privacy.html", "/no-such-page"):
+            got, head = client.get(path), client.head(path)
+            self.assertNotEqual(head.status_code, 405, path)
+            self.assertEqual(head.status_code, got.status_code, path)
+            self.assertEqual(dict(head.headers), dict(got.headers), path)
+            self.assertEqual(head.content, b"", path)
+
+    def test_head_sends_no_body_bytes(self):
+        """Checked at the ASGI level, before any server could drop the body for us."""
+        async def get_report(site_id, base_url):
+            return "<p>r</p>"
+
+        app = demo_web.build_app(get_report)
+
+        async def call(method):
+            sent = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            await app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                       "method": method, "scheme": "http", "path": "/", "raw_path": b"/",
+                       "query_string": b"", "root_path": "", "headers": [(b"host", b"testserver")],
+                       "client": ("127.0.0.1", 1), "server": ("testserver", 80)}, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+            return start["status"], dict(start["headers"]), body
+
+        get_status, get_headers, get_body = asyncio.run(call("GET"))
+        head_status, head_headers, head_body = asyncio.run(call("HEAD"))
+        self.assertEqual((head_status, head_headers, head_body), (get_status, get_headers, b""))
+        self.assertEqual(int(head_headers[b"content-length"]), len(get_body))
+
     def test_public_url_is_used_for_the_sample_shop(self):
         calls = []
 

@@ -307,6 +307,28 @@ ROBOTS = "User-agent: *\nDisallow: /report/\nDisallow: /sample/\n"
 
 # --- App -----------------------------------------------------------------------------------
 
+class HeadAsGet:
+    """Answer HEAD exactly as GET: the same status and headers, and no body.
+
+    The routes are declared for GET only, so without this, uptime checkers (which send HEAD)
+    get 405. Handing the request on as a GET keeps every page, 404s included, in step."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "HEAD":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_without_body(message):
+            if message["type"] == "http.response.body":
+                message = {**message, "body": b""}
+            await send(message)
+
+        await self.app({**scope, "method": "GET"}, receive, send_without_body)
+
+
 def build_app(get_report, public_url: str | None = None):
     """The web app. get_report(site_id, base_url) is an async function returning report HTML,
     or raising ScanFailed. base_url is this app's own address, for the made-up shop: public_url
@@ -349,6 +371,7 @@ def build_app(get_report, public_url: str | None = None):
         return PlainTextResponse(ROBOTS)
 
     app.mount("/sample", StaticFiles(directory=SITE_DIR, html=True), name="sample")
+    app.add_middleware(HeadAsGet)
     return app
 
 
