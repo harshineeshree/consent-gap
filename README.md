@@ -147,6 +147,8 @@ legal advice.
 
 ## Live demo
 
+**Try it: <https://consent-gap-demo.onrender.com/>**
+
 A public page runs the same scan on three fixed pages: example.com, the
 author's portfolio, and a made-up shop with gaps on purpose (`demo_site/`).
 It has no box to type an address, and the server accepts only those three,
@@ -162,10 +164,12 @@ python demo_web.py        # then open http://127.0.0.1:8000
 
 It runs online as one free web service built from the `Dockerfile`
 (Python, the scanner and a headless Chromium). `render.yaml` describes the
-service, so creating it takes one link:
+service, so creating your own copy takes one link:
 <https://render.com/deploy?repo=https://github.com/harshineeshree/consent-gap>.
 Free services sleep after 15 idle minutes, so the first visit after a quiet
-spell takes about a minute to wake the page before the scan starts.
+spell takes about a minute to wake the page before the scan starts. The
+server answers HEAD as well as GET, so an uptime checker pointed at the home
+page sees the same status a visitor would.
 
 The command line is unchanged and still scans any URL.
 
